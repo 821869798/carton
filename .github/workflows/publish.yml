@@ -307,6 +307,9 @@ jobs:
             --mainExe '${{ matrix.mainExe }}' \
             --packTitle "$APP_NAME" \
             --icon "$icon_path" \
+            --outputDir "$PACK_DIR"
+          compgen -G "$PACK_DIR/*.AppImage" > /dev/null || { echo "Missing AppImage for ${{ matrix.rid }}" >&2; exit 1; }
+
       - name: Create package-manager archive (Linux)
         if: runner.os == 'Linux'
         shell: bash
