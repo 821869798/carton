@@ -56,6 +56,8 @@ public partial class MainWindow
 
             var supported = requested != WindowTransparencyLevel.None && ActualTransparencyLevel == requested;
             state.SetFallback(requested != WindowTransparencyLevel.None && !supported);
+            ApplyCardBrush("CartonSettingsItemBackgroundBrush", "CardBackgroundFillColorDefaultBrush", supported);
+            ApplyCardBrush("CartonSettingsItemPointerOverBackgroundBrush", "CardBackgroundFillColorSecondaryBrush", supported);
             var dark = ActualThemeVariant == ThemeVariant.Dark;
             var fallback = dark ? Color.Parse("#FF202020") : Color.Parse("#FFF3F3F3");
             TransparencyBackgroundFallback = new SolidColorBrush(fallback);
@@ -76,5 +78,13 @@ public partial class MainWindow
             _sidebarMaterialOverride = ShellSidebar.SetValue(Border.BackgroundProperty, Brushes.Transparent, BindingPriority.Animation);
         }
         finally { _applyingMaterial = false; }
+    }
+
+    private void ApplyCardBrush(string cardKey, string fluentKey, bool micaActive)
+    {
+        if (micaActive && this.TryFindResource(fluentKey, ActualThemeVariant, out var value) && value is IBrush brush)
+            Resources[cardKey] = brush;
+        else
+            Resources.Remove(cardKey);
     }
 }
