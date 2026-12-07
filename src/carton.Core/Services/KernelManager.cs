@@ -601,28 +601,28 @@ public class KernelManager : IKernelManager
             var isDirectExecutable = platform.OS == "windows" &&
                                      string.Equals(Path.GetExtension(package.TempFilePath), ".exe", StringComparison.OrdinalIgnoreCase);
 
-            if (isDirectExecutable)
+            var stagingDirectory = Path.Combine(_dataBinDirectory, $".staging-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(stagingDirectory);
+            try
             {
-                StatusChanged?.Invoke(this, "Installing...");
-                await KillRunningKernelAsync();
-                CleanupWindowsRuntimeSidecars();
-                var destination = Path.Combine(_dataBinDirectory, "sing-box.exe");
-                File.Move(package.TempFilePath, destination, overwrite: true);
-            }
-            else
-            {
-                StatusChanged?.Invoke(this, "Extracting...");
-                await ExtractArchiveAsync(package.TempFilePath, _dataBinDirectory);
-                TryDeleteFile(package.TempFilePath);
-
-                if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                if (isDirectExecutable)
                 {
-                    var chmodPath = Path.Combine(_dataBinDirectory, "sing-box");
-                    if (File.Exists(chmodPath))
-                    {
-                        Process.Start("chmod", $"+x \"{chmodPath}\"")?.WaitForExit();
-                    }
+                    StatusChanged?.Invoke(this, "Installing...");
+                    var stagedExecutable = Path.Combine(stagingDirectory, Path.GetFileName(_dataKernelPath));
+                    File.Copy(package.TempFilePath, stagedExecutable, overwrite: true);
                 }
+                else
+                {
+                    StatusChanged?.Invoke(this, "Extracting...");
+                    await ExtractArchiveToDirectoryAsync(package.TempFilePath, stagingDirectory);
+                }
+
+                await SwapStagedKernelAsync(stagingDirectory);
+                TryDeleteFile(package.TempFilePath);
+            }
+            finally
+            {
+                TryDeleteDirectory(stagingDirectory);
             }
 
             // The data kernel now belongs to the user, so it must never be replaced by the
@@ -693,7 +693,7 @@ public class KernelManager : IKernelManager
             Directory.CreateDirectory(probeDirectory);
             try
             {
-                await ExtractArchiveAsync(package.TempFilePath, probeDirectory);
+                await ExtractArchiveToDirectoryAsync(package.TempFilePath, probeDirectory);
                 var probeBinary = Directory.EnumerateFiles(probeDirectory, "sing-box*", SearchOption.AllDirectories)
                     .FirstOrDefault(path => !path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && !path.EndsWith(".txt", StringComparison.OrdinalIgnoreCase));
                 if (probeBinary == null)
@@ -710,13 +710,7 @@ public class KernelManager : IKernelManager
             }
             finally
             {
-                try
-                {
-                    Directory.Delete(probeDirectory, recursive: true);
-                }
-                catch
-                {
-                }
+                TryDeleteDirectory(probeDirectory);
             }
         }
         catch
@@ -886,7 +880,7 @@ public class KernelManager : IKernelManager
     /// <summary>
     /// Kills any running sing-box processes that match our managed binary path.
     /// </summary>
-    private async Task KillRunningKernelAsync()
+    private async Task KillRunningKernelAsync(bool deleteExisting = true)
     {
         try
         {
@@ -905,40 +899,18 @@ public class KernelManager : IKernelManager
                 catch { }
             }
 
-            if (File.Exists(targetExe))
+            if (deleteExisting && File.Exists(targetExe))
+            {
                 File.Delete(targetExe);
+            }
         }
         catch { }
     }
 
-    private async Task ExtractArchiveAsync(string archivePath, string destination)
+    private async Task ExtractArchiveToDirectoryAsync(string archivePath, string destination)
     {
+        Directory.CreateDirectory(destination);
         var platform = PlatformInfo.Current;
-
-        try
-        {
-            var targetExe = Path.Combine(destination, platform.OS == "windows" ? "sing-box.exe" : "sing-box");
-            var processes = Process.GetProcessesByName("sing-box");
-            foreach (var p in processes)
-            {
-                try
-                {
-                    if (string.Equals(p.MainModule?.FileName, targetExe, StringComparison.OrdinalIgnoreCase))
-                    {
-                        p.Kill();
-                        await p.WaitForExitAsync();
-                    }
-                }
-                catch { } // Ignore access denied
-            }
-
-            // Also try to rename/delete existing if locked (Windows allows renaming running exe)
-            if (File.Exists(targetExe))
-            {
-                File.Delete(targetExe);
-            }
-        }
-        catch { }
 
         if (platform.OS == "windows")
         {
@@ -964,18 +936,18 @@ public class KernelManager : IKernelManager
                 throw new FileNotFoundException("No Windows runtime files were found in the archive.");
             }
 
-            CleanupWindowsRuntimeSidecars();
-
             foreach (var entry in runtimeEntries)
             {
                 entry.ExtractToFile(Path.Combine(destination, entry.Name), true);
             }
-        }
-        else
-        {
-            var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
-            Directory.CreateDirectory(tempDir);
 
+            return;
+        }
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"carton-extract-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
             using var process = new Process
             {
                 StartInfo = new ProcessStartInfo
@@ -989,23 +961,126 @@ public class KernelManager : IKernelManager
 
             process.Start();
             await process.WaitForExitAsync();
+            if (process.ExitCode != 0)
+            {
+                throw new InvalidDataException($"Failed to extract archive (tar exit code {process.ExitCode}).");
+            }
 
             var singBoxFile = Directory.GetFiles(tempDir, "sing-box", SearchOption.AllDirectories).FirstOrDefault();
-            if (singBoxFile != null)
+            if (singBoxFile == null)
             {
-                var sourceDirectory = Path.GetDirectoryName(singBoxFile);
-                File.Copy(singBoxFile, Path.Combine(destination, "sing-box"), true);
+                throw new FileNotFoundException("sing-box was not found in the archive.");
+            }
 
-                if (!string.IsNullOrWhiteSpace(sourceDirectory))
+            var sourceDirectory = Path.GetDirectoryName(singBoxFile);
+            var targetKernel = Path.Combine(destination, "sing-box");
+            File.Copy(singBoxFile, targetKernel, true);
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(targetKernel, ExecutableFileMode);
+            }
+
+            if (!string.IsNullOrWhiteSpace(sourceDirectory))
+            {
+                foreach (var soFile in Directory.EnumerateFiles(sourceDirectory, "*.so*", SearchOption.TopDirectoryOnly))
                 {
-                    foreach (var soFile in Directory.EnumerateFiles(sourceDirectory, "*.so*", SearchOption.TopDirectoryOnly))
-                    {
-                        File.Copy(soFile, Path.Combine(destination, Path.GetFileName(soFile)), true);
-                    }
+                    File.Copy(soFile, Path.Combine(destination, Path.GetFileName(soFile)), true);
+                }
+            }
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDir);
+        }
+    }
+
+    internal async Task SwapStagedKernelAsync(
+        string stagingDirectory,
+        Action<string, string>? moveFile = null)
+    {
+        moveFile ??= static (source, destination) => File.Move(source, destination, overwrite: true);
+
+        await KillRunningKernelAsync(deleteExisting: false);
+        Directory.CreateDirectory(_dataBinDirectory);
+
+        var rollbackDirectory = Path.Combine(_dataBinDirectory, $".rollback-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(rollbackDirectory);
+        var movedToRollback = new List<(string BackupPath, string OriginalPath)>();
+        var installedPaths = new List<string>();
+        var swapSucceeded = false;
+        var rollbackComplete = true;
+
+        try
+        {
+            foreach (var existingPath in Directory.EnumerateFiles(_dataBinDirectory, "*", SearchOption.TopDirectoryOnly))
+            {
+                var fileName = Path.GetFileName(existingPath);
+                if (!IsManagedKernelRuntimeFileName(fileName))
+                {
+                    continue;
+                }
+
+                var backupPath = Path.Combine(rollbackDirectory, fileName);
+                moveFile(existingPath, backupPath);
+                movedToRollback.Add((backupPath, existingPath));
+            }
+
+            foreach (var stagedPath in Directory.EnumerateFiles(stagingDirectory, "*", SearchOption.TopDirectoryOnly))
+            {
+                var fileName = Path.GetFileName(stagedPath);
+                var destinationPath = Path.Combine(_dataBinDirectory, fileName);
+                moveFile(stagedPath, destinationPath);
+                installedPaths.Add(destinationPath);
+
+                if (!OperatingSystem.IsWindows() &&
+                    string.Equals(fileName, Path.GetFileName(_dataKernelPath), StringComparison.Ordinal))
+                {
+                    File.SetUnixFileMode(destinationPath, ExecutableFileMode);
                 }
             }
 
-            Directory.Delete(tempDir, true);
+            swapSucceeded = true;
+        }
+        catch
+        {
+            foreach (var installedPath in installedPaths)
+            {
+                TryDeleteFile(installedPath);
+            }
+
+            foreach (var (backupPath, originalPath) in movedToRollback)
+            {
+                try
+                {
+                    if (File.Exists(backupPath))
+                    {
+                        moveFile(backupPath, originalPath);
+                    }
+                }
+                catch
+                {
+                    rollbackComplete = false;
+                }
+
+                if (File.Exists(backupPath))
+                {
+                    rollbackComplete = false;
+                }
+            }
+
+            if (!rollbackComplete)
+            {
+                StatusChanged?.Invoke(this, $"Rollback incomplete; backup preserved at: {rollbackDirectory}");
+            }
+
+            throw;
+        }
+        finally
+        {
+            if (swapSucceeded || rollbackComplete)
+            {
+                TryDeleteDirectory(rollbackDirectory);
+            }
         }
     }
 
@@ -1037,20 +1112,29 @@ public class KernelManager : IKernelManager
         }
     }
 
-    private void CleanupWindowsRuntimeSidecars()
+    private static void TryDeleteDirectory(string path)
     {
-        if (!OperatingSystem.IsWindows())
+        try
         {
-            return;
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
         }
-
-        TryDeleteFile(Path.Combine(_dataBinDirectory, "sing-box.exe"));
-
-        foreach (var dllPath in Directory.EnumerateFiles(_dataBinDirectory, "*.dll", SearchOption.TopDirectoryOnly))
+        catch
         {
-            TryDeleteFile(dllPath);
         }
     }
+
+    private static bool IsManagedKernelRuntimeFileName(string fileName)
+        => string.Equals(fileName, "sing-box", StringComparison.OrdinalIgnoreCase) ||
+           string.Equals(fileName, "sing-box.exe", StringComparison.OrdinalIgnoreCase) ||
+           fileName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+           IsSharedLibraryFileName(fileName);
+
+    private static bool IsSharedLibraryFileName(string fileName)
+        => fileName.EndsWith(".so", StringComparison.OrdinalIgnoreCase) ||
+           fileName.Contains(".so.", StringComparison.OrdinalIgnoreCase);
 
     private static string GetArchiveEntryDirectory(string fullName)
     {
@@ -1087,49 +1171,24 @@ public class KernelManager : IKernelManager
                 return false;
             }
 
-            var platform = PlatformInfo.Current;
-            var targetExe = _dataKernelPath;
-            var targetDirectory = Path.GetDirectoryName(targetExe) ?? _dataBinDirectory;
             var sourceDirectory = Path.GetDirectoryName(sourcePath);
-            var sourceNaiveProxyRuntime = string.IsNullOrWhiteSpace(sourceDirectory)
-                ? null
-                : Path.Combine(sourceDirectory, WindowsNaiveProxyRuntimeDll);
-            var targetNaiveProxyRuntime = Path.Combine(targetDirectory, WindowsNaiveProxyRuntimeDll);
-
-            // Kill running processes if any
+            var stagingDirectory = Path.Combine(_dataBinDirectory, $".staging-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(stagingDirectory);
             try
             {
-                var processes = Process.GetProcessesByName("sing-box");
-                foreach (var p in processes)
-                {
-                    if (string.Equals(p.MainModule?.FileName, targetExe, StringComparison.OrdinalIgnoreCase))
-                    {
-                        p.Kill();
-                        await p.WaitForExitAsync();
-                    }
-                }
+                var stagedExecutable = Path.Combine(stagingDirectory, Path.GetFileName(_dataKernelPath));
+                File.Copy(sourcePath, stagedExecutable, overwrite: true);
 
-                if (File.Exists(targetExe))
-                {
-                    File.Delete(targetExe);
-                }
+                CopyCustomKernelSidecarsToStaging(
+                    sourceDirectory,
+                    stagingDirectory,
+                    OperatingSystem.IsWindows());
+
+                await SwapStagedKernelAsync(stagingDirectory);
             }
-            catch { }
-
-            File.Copy(sourcePath, targetExe, true);
-
-            if (OperatingSystem.IsWindows())
+            finally
             {
-                if (!string.IsNullOrWhiteSpace(sourceNaiveProxyRuntime) && File.Exists(sourceNaiveProxyRuntime))
-                {
-                    TryDeleteFile(targetNaiveProxyRuntime);
-                    File.Copy(sourceNaiveProxyRuntime, targetNaiveProxyRuntime, true);
-                }
-            }
-
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                Process.Start("chmod", $"+x \"{targetExe}\"")?.WaitForExit();
+                TryDeleteDirectory(stagingDirectory);
             }
 
             TryDeleteFile(_builtinKernelMarkerPath);
@@ -1142,6 +1201,38 @@ public class KernelManager : IKernelManager
         {
             StatusChanged?.Invoke(this, $"Failed to install custom kernel: {ex.Message}");
             return false;
+        }
+    }
+
+    internal static void CopyCustomKernelSidecarsToStaging(
+        string? sourceDirectory,
+        string stagingDirectory,
+        bool isWindows)
+    {
+        if (string.IsNullOrWhiteSpace(sourceDirectory) || !Directory.Exists(sourceDirectory))
+        {
+            return;
+        }
+
+        if (isWindows)
+        {
+            var sourceNaiveProxyRuntime = Path.Combine(sourceDirectory, WindowsNaiveProxyRuntimeDll);
+            if (File.Exists(sourceNaiveProxyRuntime))
+            {
+                File.Copy(
+                    sourceNaiveProxyRuntime,
+                    Path.Combine(stagingDirectory, WindowsNaiveProxyRuntimeDll),
+                    overwrite: true);
+            }
+
+            return;
+        }
+
+        // Always copy into the isolated staging directory even when sourceDirectory is
+        // _dataBinDirectory itself, so SwapStagedKernelAsync does not drop existing .so files.
+        foreach (var soFile in Directory.EnumerateFiles(sourceDirectory, LinuxNaiveProxyRuntimePattern, SearchOption.TopDirectoryOnly))
+        {
+            File.Copy(soFile, Path.Combine(stagingDirectory, Path.GetFileName(soFile)), overwrite: true);
         }
     }
 
@@ -1158,10 +1249,20 @@ public class KernelManager : IKernelManager
 
             TryDeleteFile(_builtinKernelMarkerPath);
 
-            foreach (var dllPath in Directory.EnumerateFiles(_dataBinDirectory, "*.dll", SearchOption.TopDirectoryOnly))
+            if (Directory.Exists(_dataBinDirectory))
             {
-                removedAny = true;
-                TryDeleteFile(dllPath);
+                foreach (var filePath in Directory.EnumerateFiles(_dataBinDirectory, "*", SearchOption.TopDirectoryOnly))
+                {
+                    var fileName = Path.GetFileName(filePath);
+                    if (!fileName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+                        !IsSharedLibraryFileName(fileName))
+                    {
+                        continue;
+                    }
+
+                    removedAny = true;
+                    TryDeleteFile(filePath);
+                }
             }
 
             await GetInstalledKernelInfoAsync();
