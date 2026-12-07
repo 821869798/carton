@@ -23,6 +23,8 @@ const REQUEST_FILE_ARG: &str = "--request-file";
 const TOKEN_HEADER: &str = "X-Carton-Helper-Token";
 const MAX_STARTUP_LOG_LINES: usize = 128;
 const MAX_STARTUP_LOG_LINE_LENGTH: usize = 2048;
+const MAX_RUNTIME_STDERR_LINES: usize = 80;
+const MAX_CRASH_STDERR_LINES: usize = 64;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const STILL_ACTIVE: u32 = 259;
 
@@ -127,6 +129,10 @@ struct HelperState {
     last_api_secret: Option<String>,
     log_file: Option<Arc<Mutex<fs::File>>>,
     startup_logs: VecDeque<WindowsHelperStartupLogLine>,
+    runtime_stderr: VecDeque<String>,
+    crash_stderr: Vec<String>,
+    crash_stderr_latched: bool,
+    stderr_eof: bool,
     startup_log_session: u64,
     next_startup_log_sequence: u64,
     capture_startup_logs: bool,
@@ -150,6 +156,10 @@ impl HelperRuntime {
                 last_api_secret: None,
                 log_file: None,
                 startup_logs: VecDeque::with_capacity(MAX_STARTUP_LOG_LINES),
+                runtime_stderr: VecDeque::with_capacity(MAX_RUNTIME_STDERR_LINES),
+                crash_stderr: Vec::new(),
+                crash_stderr_latched: false,
+                stderr_eof: false,
                 startup_log_session: 0,
                 next_startup_log_sequence: 1,
                 capture_startup_logs: false,

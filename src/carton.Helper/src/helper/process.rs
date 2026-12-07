@@ -108,10 +108,10 @@ impl HelperRuntime {
 
         let pid = child.id();
         if let Some(stdout) = child.stdout.take() {
-            self.spawn_log_pump(stdout, log_file.clone(), startup_log_session);
+            self.spawn_log_pump(stdout, log_file.clone(), startup_log_session, false);
         }
         if let Some(stderr) = child.stderr.take() {
-            self.spawn_log_pump(stderr, log_file.clone(), startup_log_session);
+            self.spawn_log_pump(stderr, log_file.clone(), startup_log_session, true);
         }
 
         {
@@ -128,7 +128,7 @@ impl HelperRuntime {
         }
 
         if let Some(exit_code) = self.wait_for_early_exit(Duration::from_millis(300)) {
-            let recent_log = self.recent_startup_log_snapshot(10);
+            let recent_log = self.recent_exit_error_snapshot(16);
             let error =
                 recent_log.unwrap_or_else(|| format!("sing-box exited with code {exit_code}"));
             return WindowsHelperActionResponse {
@@ -217,24 +217,18 @@ impl HelperRuntime {
         let mut api_address = None;
         let mut api_secret = None;
 
-        {
+        let exited_session_for_drain = {
             let mut state = self.state.lock().unwrap();
+            let mut exited_session = None;
             if let Some(child) = state.child.as_mut() {
                 match child.try_wait()? {
                     Some(status) => {
                         state.last_known_pid = Some(child.id());
                         state.last_known_exit_code = status.code();
-                        if state.last_known_error.is_none() {
-                            state.last_known_error = self
-                                .recent_startup_log_snapshot_locked(&state, 12)
-                                .or_else(|| {
-                                    Some(format!(
-                                        "sing-box exited with code {}",
-                                        status.code().unwrap_or(-1)
-                                    ))
-                                });
-                        }
                         state.child = None;
+                        if state.last_known_error.is_none() {
+                            exited_session = Some((status.code(), state.startup_log_session));
+                        }
                     }
                     None => {
                         pid = Some(child.id());
@@ -246,15 +240,32 @@ impl HelperRuntime {
                     }
                 }
             }
+            exited_session
+        };
 
-            if !is_running {
-                pid = state.last_known_pid;
-                exit_code = state.last_known_exit_code;
-                error = state.last_known_error.clone();
-                has_process = state.last_known_pid.is_some() || state.last_known_error.is_some();
-                api_address = state.last_api_address.clone();
-                api_secret = state.last_api_secret.clone();
+        if let Some((code, session)) = exited_session_for_drain {
+            self.wait_for_stderr_eof(session, Duration::from_millis(250));
+            let mut state = self.state.lock().unwrap();
+            if state.startup_log_session == session && state.last_known_error.is_none() {
+                state.last_known_error = self
+                    .recent_exit_error_snapshot_locked(&state, 16)
+                    .or_else(|| {
+                        Some(format!(
+                            "sing-box exited with code {}",
+                            code.unwrap_or(-1)
+                        ))
+                    });
             }
+        }
+
+        if !is_running {
+            let state = self.state.lock().unwrap();
+            pid = state.last_known_pid;
+            exit_code = state.last_known_exit_code;
+            error = state.last_known_error.clone();
+            has_process = state.last_known_pid.is_some() || state.last_known_error.is_some();
+            api_address = state.last_api_address.clone();
+            api_secret = state.last_api_secret.clone();
         }
 
         let mut api_ready = is_running && http::is_api_ready(api_address, api_secret);
@@ -263,30 +274,42 @@ impl HelperRuntime {
         // startup failure that happened during the probe (for example, a bind error)
         // is returned with its captured stderr instead of a stale "running" status.
         if is_running {
-            let mut state = self.state.lock().unwrap();
-            if let Some(child) = state.child.as_mut() {
-                if let Some(status) = child.try_wait()? {
-                    state.last_known_pid = Some(child.id());
-                    state.last_known_exit_code = status.code();
-                    if state.last_known_error.is_none() {
-                        state.last_known_error = self
-                            .recent_startup_log_snapshot_locked(&state, 12)
-                            .or_else(|| {
-                                Some(format!(
-                                    "sing-box exited with code {}",
-                                    status.code().unwrap_or(-1)
-                                ))
-                            });
+            let post_probe_exit = {
+                let mut state = self.state.lock().unwrap();
+                if let Some(child) = state.child.as_mut() {
+                    if let Some(status) = child.try_wait()? {
+                        state.last_known_pid = Some(child.id());
+                        state.last_known_exit_code = status.code();
+                        state.child = None;
+                        Some((status.code(), state.startup_log_session))
+                    } else {
+                        None
                     }
-                    state.child = None;
-
-                    pid = state.last_known_pid;
-                    exit_code = state.last_known_exit_code;
-                    error = state.last_known_error.clone();
-                    has_process = true;
-                    is_running = false;
-                    api_ready = false;
+                } else {
+                    None
                 }
+            };
+
+            if let Some((code, session)) = post_probe_exit {
+                self.wait_for_stderr_eof(session, Duration::from_millis(250));
+                let mut state = self.state.lock().unwrap();
+                if state.startup_log_session == session && state.last_known_error.is_none() {
+                    state.last_known_error = self
+                        .recent_exit_error_snapshot_locked(&state, 16)
+                        .or_else(|| {
+                            Some(format!(
+                                "sing-box exited with code {}",
+                                code.unwrap_or(-1)
+                            ))
+                        });
+                }
+
+                pid = state.last_known_pid;
+                exit_code = state.last_known_exit_code;
+                error = state.last_known_error.clone();
+                has_process = true;
+                is_running = false;
+                api_ready = false;
             }
         }
 
@@ -314,23 +337,50 @@ impl HelperRuntime {
     fn wait_for_early_exit(&self, timeout: Duration) -> Option<i32> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            let mut state = self.state.lock().unwrap();
-            if let Some(child) = state.child.as_mut() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    let exit_code = status.code().unwrap_or(-1);
-                    state.last_known_exit_code = Some(exit_code);
-                    state.last_known_error = self
-                        .recent_startup_log_snapshot_locked(&state, 10)
-                        .or_else(|| Some(format!("sing-box exited with code {exit_code}")));
-                    state.child = None;
-                    return Some(exit_code);
+            let exited = {
+                let mut state = self.state.lock().unwrap();
+                if let Some(child) = state.child.as_mut() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        let exit_code = status.code().unwrap_or(-1);
+                        state.last_known_exit_code = Some(exit_code);
+                        state.child = None;
+                        Some((exit_code, state.startup_log_session))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            };
+
+            if let Some((exit_code, session)) = exited {
+                self.wait_for_stderr_eof(session, Duration::from_millis(250));
+                let mut state = self.state.lock().unwrap();
+                if state.startup_log_session == session && state.last_known_error.is_none() {
+                    state.last_known_error = self
+                        .recent_exit_error_snapshot_locked(&state, 16)
+                        .or_else(|| Some(format!("sing-box exited with code {exit_code}")));
+                }
+                return Some(exit_code);
             }
-            drop(state);
             thread::sleep(Duration::from_millis(20));
         }
 
         None
+    }
+
+    fn wait_for_stderr_eof(&self, startup_log_session: u64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let done = {
+                let state = self.state.lock().unwrap();
+                state.startup_log_session != startup_log_session || state.stderr_eof
+            };
+            if done || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn remember_start_failure(
@@ -385,4 +435,115 @@ fn replace_file(source: &std::path::Path, destination: &std::path::Path) -> io::
 
 fn path_to_wide(path: &std::path::Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{HelperRuntime, LaunchOptions, WindowsHelperStartRequest};
+    use std::fs;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn process_status_captures_runtime_stderr_panic_after_startup_capture_stops() {
+        let work_dir = std::env::temp_dir().join(format!(
+            "carton-helper-crash-e2e-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let config_path = work_dir.join("config.json");
+        fs::write(&config_path, "{}").unwrap();
+
+        let payload_path = work_dir.join("panic_payload.txt");
+        let mut payload = String::from(
+            "panic: runtime error: invalid memory address or nil pointer dereference\n\
+             [signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x1234]\n\
+             goroutine 42 [running]:\n\
+             github.com/sagernet/sing-box/protocol/vless.(*Outbound).DialContext()\n\
+             \t/build/protocol/vless/outbound.go:123 +0x45\n",
+        );
+        for i in 0..120 {
+            payload.push_str(&format!("goroutine {} [select]:\n\truntime/proc.go:{i}\n", 100 + i));
+        }
+        fs::write(&payload_path, payload).unwrap();
+
+        let script_path = work_dir.join("fake-sing-box.cmd");
+        let script = "@echo off\r\n\
+            echo INFO[0000] sing-box started 1>&2\r\n\
+            :waitloop\r\n\
+            if exist \"%~dp0crash.trigger\" goto docrash\r\n\
+            ping -n 2 127.0.0.1 >nul\r\n\
+            goto waitloop\r\n\
+            :docrash\r\n\
+            type \"%~dp0panic_payload.txt\" 1>&2\r\n\
+            exit /b 2\r\n";
+        fs::write(&script_path, script).unwrap();
+
+        let runtime = HelperRuntime::new(LaunchOptions {
+            port: 1,
+            token: "token".into(),
+            parent_pid: 0,
+        });
+
+        let start_response = runtime.start_sing_box(WindowsHelperStartRequest {
+            sing_box_path: script_path.to_string_lossy().into_owned(),
+            config_path: config_path.to_string_lossy().into_owned(),
+            working_directory: work_dir.to_string_lossy().into_owned(),
+            log_path: String::new(),
+            result_file_path: String::new(),
+            api_address: String::new(),
+            api_secret: None,
+        });
+        assert!(
+            start_response.success,
+            "start failed: {:?}",
+            start_response.error
+        );
+        assert!(start_response.pid.is_some());
+
+        // Simulate post-startup state once API becomes ready.
+        {
+            let mut state = runtime.state.lock().unwrap();
+            state.capture_startup_logs = false;
+        }
+
+        fs::write(work_dir.join("crash.trigger"), "crash").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let final_status = loop {
+            let status = runtime.process_status(None).unwrap();
+            if !status.is_running {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let stderr_dump = {
+                    let state = runtime.state.lock().unwrap();
+                    format!(
+                        "startup_logs={:?}, runtime_stderr={:?}, crash_stderr={:?}, stderr_eof={}",
+                        state.startup_logs, state.runtime_stderr, state.crash_stderr, state.stderr_eof
+                    )
+                };
+                let _ = runtime.stop_sing_box(true, None);
+                let _ = fs::remove_dir_all(&work_dir);
+                panic!("timed out waiting for fake sing-box process to exit; {stderr_dump}");
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+
+        let _ = runtime.stop_sing_box(true, None);
+        let _ = fs::remove_dir_all(&work_dir);
+
+        assert!(final_status.has_process);
+        assert!(!final_status.is_running);
+        assert_eq!(final_status.exit_code, Some(2));
+        let error = final_status.error.expect("expected panic error text");
+        assert!(
+            error.starts_with("panic: runtime error: invalid memory address or nil pointer dereference\n"),
+            "unexpected error: {error}"
+        );
+        assert!(error.contains("\t/build/protocol/vless/outbound.go:123 +0x45"));
+        assert!(!error.contains("INFO[0000] sing-box started"));
+    }
 }

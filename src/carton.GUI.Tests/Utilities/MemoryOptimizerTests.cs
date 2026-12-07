@@ -29,11 +29,15 @@ public sealed class MemoryOptimizerTests
     [Fact]
     public void CompactAndTrim_ActuallyReclaimsManagedMemory()
     {
-        // Allocate a large, provably dead graph, then assert the optimizer really collects
-        // it. A no-op implementation (the original bug) fails this.
-        AllocateGarbage();
+        // Hold the 24 MB graph alive until `before` is sampled so a concurrent GC from
+        // parallel tests cannot reclaim it before the baseline is recorded.
+        var garbage = AllocateGarbage();
 
         var before = GC.GetTotalMemory(forceFullCollection: false);
+        GC.KeepAlive(garbage);
+        garbage.Clear();
+        garbage.TrimExcess();
+        garbage = null;
 
         MemoryOptimizer.CompactAndTrimNow();
 
@@ -54,16 +58,16 @@ public sealed class MemoryOptimizerTests
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void AllocateGarbage()
+    private static List<byte[]> AllocateGarbage()
     {
-        // ~24 MB of short-lived arrays across gen0/LOH, unreachable on return.
-        var sink = new List<byte[]>();
+        // ~24 MB of short-lived arrays across gen0/LOH, cleared once `before` is sampled.
+        var sink = new List<byte[]>(24);
         for (var i = 0; i < 24; i++)
         {
             sink.Add(new byte[1024 * 1024]);
         }
 
-        GC.KeepAlive(sink);
+        return sink;
     }
 
     [Fact]

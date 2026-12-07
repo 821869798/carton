@@ -32,7 +32,7 @@ public sealed class MockSingBoxServer : StartedService.StartedServiceBase
     private readonly List<Group> _groups = new();
     private readonly List<Connection> _connections = new();
     private readonly Dictionary<string, Connection> _closed = new();
-    private readonly List<string> _logLines = new();
+    private readonly List<(LogLevel Level, string Message)> _logLines = new();
     private readonly List<(string GroupTag, bool IsExpand)> _groupExpandCalls = new();
     private readonly List<string> _urlTestCalls = new();
     private readonly List<(string GroupTag, string OutboundTag)> _selectCalls = new();
@@ -142,6 +142,14 @@ public sealed class MockSingBoxServer : StartedService.StartedServiceBase
             connection.ClosedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             _connections.Remove(connection);
             _closed[id] = connection;
+        }
+    }
+
+    public void AddLogMessage(LogLevel level, string message)
+    {
+        lock (_syncRoot)
+        {
+            _logLines.Add((level, message));
         }
     }
 
@@ -432,15 +440,21 @@ public sealed class MockSingBoxServer : StartedService.StartedServiceBase
         }
     }
 
+    public override Task<DefaultLogLevel> GetDefaultLogLevel(Empty request, ServerCallContext context)
+    {
+        AssertAuthenticated(context);
+        return Task.FromResult(new DefaultLogLevel { Level = LogLevel.Info });
+    }
+
     public override async Task SubscribeLog(Empty request, IServerStreamWriter<Log> responseStream, ServerCallContext context)
     {
         AssertAuthenticated(context);
         var replay = new Log { Reset = true };
         lock (_syncRoot)
         {
-            foreach (var line in _logLines)
+            foreach (var (level, message) in _logLines)
             {
-                replay.Messages.Add(new Log.Types.Message { Level = LogLevel.Info, Message_ = line });
+                replay.Messages.Add(new Log.Types.Message { Level = level, Message_ = message });
             }
         }
 

@@ -105,6 +105,8 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
     private int _apiPort => HttpClientFactory.LocalApiPort;
     private bool _disposed;
     private readonly ConcurrentQueue<string> _errorOutput = new();
+    private readonly KernelCrashCapture _crashCapture = new();
+    private int _elevatedRuntimeExitReported;
     private int? _elevatedPid;
     private const int MaxErrorOutputLines = 80;
     private const int MaxKernelOutputSummaryLines = 5;
@@ -214,6 +216,7 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
             if (_state.Status != ServiceStatus.Running)
             {
                 _state.StartTime ??= DateTime.Now;
+                Interlocked.Exchange(ref _elevatedRuntimeExitReported, 0);
                 UpdateStatus(ServiceStatus.Running);
                 LogDebug("Detected existing sing-box instance, synchronized running state");
             }
@@ -320,6 +323,8 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
         try
         {
             _errorOutput.Clear();
+            _crashCapture.Reset();
+            Interlocked.Exchange(ref _elevatedRuntimeExitReported, 0);
             ResetSessionMetrics();
 
             LogDebug($"Starting sing-box with config: {configPath}");
@@ -344,6 +349,8 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
             }
 
             startupLogSession = BeginStartupLogCapture();
+            var stderrClosed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var exitHandled = 0;
             var process = new Process
             {
                 StartInfo = new ProcessStartInfo
@@ -386,8 +393,21 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
             {
                 try
                 {
+                    if (e.Data is null)
+                    {
+                        stderrClosed.TrySetResult(true);
+                        return;
+                    }
+
                     if (!string.IsNullOrEmpty(e.Data))
                     {
+                        // Always retain runtime stderr tail/crash traces even after
+                        // StopStartupLogCapture disables startup UI forwarding.
+                        if (Volatile.Read(ref _startupLogCaptureSession) == startupLogSession)
+                        {
+                            _crashCapture.RecordStderrLine(e.Data);
+                        }
+
                         if (IsStartupLogCaptureActive(startupLogSession))
                         {
                             EnqueueErrorOutput(e.Data);
@@ -406,16 +426,19 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
                 try
                 {
                     var exitCode = process.ExitCode;
-                    if (_state.Status == ServiceStatus.Running || _state.Status == ServiceStatus.Starting)
+                    if (_state.Status == ServiceStatus.Running &&
+                        ReferenceEquals(_process, process) &&
+                        Volatile.Read(ref _startupLogCaptureSession) == startupLogSession)
                     {
-                        var errorMsg = $"sing-box exited with code {exitCode}";
-                        var summary = BuildKernelOutputSummary();
-                        if (summary.Length > 0)
-                        {
-                            errorMsg += $": {summary}";
-                        }
-                        LogError($"{errorMsg}");
-                        SetError(errorMsg);
+                        // Cancel gRPC streams immediately so monitor loops do not flood
+                        // "Unavailable" warnings before the stderr crash trace is reported.
+                        CancelRuntimeMonitors();
+                        _ = HandleUnexpectedProcessExitAsync(
+                            process,
+                            startupLogSession,
+                            exitCode,
+                            stderrClosed.Task,
+                            () => Interlocked.CompareExchange(ref exitHandled, 1, 0) == 0);
                     }
                 }
                 catch (Exception ex)
@@ -446,16 +469,12 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
                 StopStartupLogCapture(startupLogSession);
                 if (_process.HasExited)
                 {
+                    await Task.WhenAny(stderrClosed.Task, Task.Delay(300));
+                    Interlocked.Exchange(ref exitHandled, 1);
                     var exitCode = _process.ExitCode;
-                    var errorMsg = $"sing-box process exited unexpectedly with code {exitCode}";
-                    var exitSummary = BuildKernelOutputSummary();
-                    if (exitSummary.Length > 0)
-                    {
-                        errorMsg += $"\n{exitSummary}";
-                    }
-                    LogError($"{errorMsg}");
+                    var diagnostics = _crashCapture.BuildExitDiagnostics(exitCode, _errorOutput.ToArray());
                     await CleanupFailedStartAttemptAsync();
-                    SetError(errorMsg);
+                    ReportUnexpectedKernelExit(exitCode, diagnostics);
                     return false;
                 }
 
@@ -473,6 +492,18 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
                 return false;
             }
 
+            if (process.HasExited)
+            {
+                StopStartupLogCapture(startupLogSession);
+                await Task.WhenAny(stderrClosed.Task, Task.Delay(300));
+                Interlocked.Exchange(ref exitHandled, 1);
+                var exitCode = process.ExitCode;
+                var diagnostics = _crashCapture.BuildExitDiagnostics(exitCode, _errorOutput.ToArray());
+                await CleanupFailedStartAttemptAsync();
+                ReportUnexpectedKernelExit(exitCode, diagnostics);
+                return false;
+            }
+
             _errorOutput.Clear();
             _state.StartTime = DateTime.Now;
             UpdateStatus(ServiceStatus.Running);
@@ -480,10 +511,28 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
 
             EnsureRuntimeMonitorsRunning();
 
+            if (process.HasExited && Interlocked.CompareExchange(ref exitHandled, 1, 0) == 0)
+            {
+                CancelRuntimeMonitors();
+                _ = HandleUnexpectedProcessExitAsync(
+                    process,
+                    startupLogSession,
+                    process.ExitCode,
+                    stderrClosed.Task,
+                    static () => true);
+            }
+
             // Kernel startup churns config JSON, gRPC handshakes and process plumbing;
             // reclaim once the dust settles. CompactAndTrim is already async + rate limited.
             _ = Task.Delay(1500).ContinueWith(
-                static _ => MemoryOptimizer.CompactAndTrim(),
+                static (_, state) =>
+                {
+                    if (state is SingBoxManager manager && !manager._disposed)
+                    {
+                        MemoryOptimizer.CompactAndTrim();
+                    }
+                },
+                this,
                 TaskScheduler.Default);
 
             LogTiming("start.end_success", timing.Elapsed);
@@ -665,6 +714,8 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
                 return;
             }
             _elevatedPid = null;
+            _crashCapture.Reset();
+            Interlocked.Exchange(ref _elevatedRuntimeExitReported, 0);
             ResetSessionMetrics();
 
             // Ensure the system proxy is cleared even if sing-box did not
@@ -686,7 +737,14 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
             // all dead now. Force the trim (bypass the rate limiter) - this is rare and
             // reclaims the most.
             _ = Task.Delay(500).ContinueWith(
-                static _ => MemoryOptimizer.CompactAndTrimNow(),
+                static (_, state) =>
+                {
+                    if (state is SingBoxManager manager && !manager._disposed)
+                    {
+                        MemoryOptimizer.CompactAndTrimNow();
+                    }
+                },
+                this,
                 TaskScheduler.Default);
         }
         catch (Exception ex)
@@ -834,10 +892,22 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
     {
         if (IsRuntimeDiagnosticLevel(entry.Level))
         {
-            EnqueueErrorOutput(entry.Message);
+            EnqueueErrorOutput(FormatKernelErrorOutputLine(entry));
         }
 
         LogReceived?.Invoke(this, entry);
+    }
+
+    internal static string FormatKernelErrorOutputLine(KernelLogEntry entry)
+    {
+        if (string.IsNullOrWhiteSpace(entry.Level) ||
+            string.IsNullOrWhiteSpace(entry.Message) ||
+            IsKernelDiagnosticLine(entry.Message))
+        {
+            return entry.Message;
+        }
+
+        return $"{entry.Level.ToUpperInvariant()} {entry.Message}";
     }
 
     private int BeginStartupLogCapture()
@@ -979,6 +1049,100 @@ public partial class SingBoxManager : ISingBoxManager, IDisposable
                string.Equals(level, "Error", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(level, "Fatal", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(level, "Panic", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task HandleUnexpectedProcessExitAsync(
+        Process process,
+        int session,
+        int exitCode,
+        Task stderrClosedTask,
+        Func<bool> claimExitReport)
+    {
+        try
+        {
+            await Task.WhenAny(stderrClosedTask, Task.Delay(500)).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+
+        if (_disposed ||
+            !ReferenceEquals(_process, process) ||
+            Volatile.Read(ref _startupLogCaptureSession) != session ||
+            _state.Status != ServiceStatus.Running ||
+            !claimExitReport())
+        {
+            return;
+        }
+
+        var diagnostics = _crashCapture.BuildExitDiagnostics(exitCode, _errorOutput.ToArray());
+        ReportUnexpectedKernelExit(exitCode, diagnostics);
+    }
+
+    private void ReportUnexpectedKernelExit(int exitCode, KernelExitDiagnostics diagnostics)
+    {
+        var crashLogPath = TryWriteCrashLogFile(exitCode, diagnostics.CrashFileLines);
+        foreach (var line in diagnostics.CrashLogLines)
+        {
+            LogReceived?.Invoke(this, new KernelLogEntry("Fatal", line));
+        }
+
+        var errorLogMessage = diagnostics.SummaryMessage;
+        if (!string.IsNullOrWhiteSpace(crashLogPath) && diagnostics.CrashFileLines.Count > 0)
+        {
+            errorLogMessage += $"\nCrash log saved to: {crashLogPath}";
+        }
+
+        LogError(errorLogMessage);
+        TryClearSystemProxyIfEnabled();
+        SetError(diagnostics.SummaryMessage);
+    }
+
+    private string? TryWriteCrashLogFile(int exitCode, IReadOnlyList<string> lines)
+    {
+        if (lines.Count == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            var logsDirectory = Path.Combine(_workingDirectory, "logs");
+            Directory.CreateDirectory(logsDirectory);
+            var crashLogPath = Path.Combine(logsDirectory, "sing-box-crash.log");
+            var content = new StringBuilder();
+            content.AppendLine($"[{DateTimeOffset.Now:O}] sing-box exited with code {exitCode}");
+            foreach (var line in lines)
+            {
+                content.AppendLine(line);
+            }
+
+            File.WriteAllText(crashLogPath, content.ToString(), new UTF8Encoding(false));
+            return crashLogPath;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void TryClearSystemProxyIfEnabled()
+    {
+        if (!_systemProxyEnabled)
+        {
+            return;
+        }
+
+        try
+        {
+            SystemProxyHelper.ClearSystemProxy();
+            _systemProxyEnabled = false;
+            LogDebug("Cleared system proxy after unexpected kernel exit");
+        }
+        catch (Exception ex)
+        {
+            LogWarn($"Failed to clear system proxy after unexpected kernel exit: {ex.Message}");
+        }
     }
 
     private void SetError(string message)
