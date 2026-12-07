@@ -494,23 +494,54 @@ public sealed class MockSingBoxServer : StartedService.StartedServiceBase
     }
 
     private TaskCompletionSource<bool>? _clashModeGate;
+    private int _failNextSubscribeClashModeCount;
+    private bool _failActiveClashModeStream;
+
+    public void FailNextSubscribeClashMode(int count)
+    {
+        lock (_syncRoot)
+        {
+            _failNextSubscribeClashModeCount = count;
+        }
+    }
+
+    public void FailActiveClashModeStream()
+    {
+        lock (_syncRoot)
+        {
+            _failActiveClashModeStream = true;
+            _clashModeGate?.TrySetResult(true);
+        }
+    }
 
     public override async Task SubscribeClashMode(Empty request, IServerStreamWriter<Daemon.ClashMode> responseStream, ServerCallContext context)
     {
         AssertAuthenticated(context);
+        lock (_syncRoot)
+        {
+            if (_failNextSubscribeClashModeCount > 0)
+            {
+                _failNextSubscribeClashModeCount--;
+                throw new RpcException(new Grpc.Core.Status(StatusCode.Unavailable, "transient mode disconnect"));
+            }
+        }
+
         // Initial push carries the current mode; every subsequent change (including
         // SetClashMode from any client) pushes the new mode - mirroring the kernel.
         await responseStream.WriteAsync(new Daemon.ClashMode { Mode = _currentMode });
         while (!context.CancellationToken.IsCancellationRequested)
         {
-            var gate = _clashModeGate;
-            if (gate == null)
+            TaskCompletionSource<bool> gate;
+            lock (_syncRoot)
             {
-                lock (_syncRoot)
+                if (_failActiveClashModeStream)
                 {
-                    _clashModeGate ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    gate = _clashModeGate;
+                    _failActiveClashModeStream = false;
+                    throw new RpcException(new Grpc.Core.Status(StatusCode.Unavailable, "forced active mode disconnect"));
                 }
+
+                _clashModeGate ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                gate = _clashModeGate;
             }
 
             var completed = await Task.WhenAny(gate.Task, Task.Delay(500, context.CancellationToken));
@@ -519,6 +550,11 @@ public sealed class MockSingBoxServer : StartedService.StartedServiceBase
                 lock (_syncRoot)
                 {
                     _clashModeGate = null;
+                    if (_failActiveClashModeStream)
+                    {
+                        _failActiveClashModeStream = false;
+                        throw new RpcException(new Grpc.Core.Status(StatusCode.Unavailable, "forced active mode disconnect"));
+                    }
                 }
 
                 await responseStream.WriteAsync(new Daemon.ClashMode { Mode = _currentMode });

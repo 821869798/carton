@@ -314,6 +314,11 @@ public partial class SingBoxManager
                     break;
                 }
 
+                if (await ShouldSuppressMonitorDisconnectWarningAsync(e.StatusCode, consecutiveFailures, cancellationToken).ConfigureAwait(false))
+                {
+                    break;
+                }
+
                 // Stream broke (e.g. kernel reload / restart): reconnect with backoff.
                 consecutiveFailures++;
                 if (consecutiveFailures == 1 || consecutiveFailures % 10 == 0)
@@ -379,6 +384,11 @@ public partial class SingBoxManager
                     break;
                 }
 
+                if (await ShouldSuppressMonitorDisconnectWarningAsync(e.StatusCode, consecutiveFailures, cancellationToken).ConfigureAwait(false))
+                {
+                    break;
+                }
+
                 consecutiveFailures++;
                 if (consecutiveFailures == 1 || consecutiveFailures % 10 == 0)
                 {
@@ -416,6 +426,8 @@ public partial class SingBoxManager
                         break;
                     }
 
+                    consecutiveFailures = 0;
+
                     if (string.IsNullOrWhiteSpace(message.Mode))
                     {
                         // The kernel may push an empty mode right after a reload before
@@ -450,6 +462,11 @@ public partial class SingBoxManager
                 if (IsTerminalRpcFailure(e.StatusCode))
                 {
                     LogWarn($"Outbound mode monitor terminal error, stopping: {e.StatusCode} {e.Message}");
+                    break;
+                }
+
+                if (await ShouldSuppressMonitorDisconnectWarningAsync(e.StatusCode, consecutiveFailures, cancellationToken).ConfigureAwait(false))
+                {
                     break;
                 }
 

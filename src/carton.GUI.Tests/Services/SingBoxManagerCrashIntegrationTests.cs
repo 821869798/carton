@@ -86,6 +86,7 @@ public sealed class SingBoxManagerCrashIntegrationTests
                   ping -n 2 127.0.0.1 >nul
                   goto waitloop
                   :docrash
+                  echo crash> "%~dp0crash.ack"
                   type "%~dp0panic_payload.txt" 1>&2
                   exit /b 2
                   """;
@@ -116,6 +117,7 @@ public sealed class SingBoxManagerCrashIntegrationTests
                   while [ ! -f "$dir/crash.trigger" ]; do
                     sleep 0.1
                   done
+                  touch "$dir/crash.ack"
                   cat "$dir/panic_payload.txt" >&2
                   exit 2
                   """;
@@ -311,6 +313,257 @@ public sealed class SingBoxManagerCrashIntegrationTests
             manager?.Dispose();
             SingBoxApiClientFactory.Reset();
             HttpClientFactory.ClearLocalNativeApi();
+            TryDeleteDirectory(workDir);
+        }
+    }
+
+    [Fact]
+    public async Task StopAsync_DoesNotLogCancelledMonitorWarnings()
+    {
+        var (workDir, configPath, fakeBinaryPath, _) = CreateTestWorkspace(immediateStartupCrash: false);
+        var server = new MockSingBoxServer();
+        server.AddLogMessage(DaemonLogLevel.Info, "INFO[0000] sing-box started");
+
+        var (grpcPort, host) = MockSingBoxServer.Start(server);
+        var unusedLocalApiPort = GetUnusedLoopbackPort();
+        SingBoxManager? manager = null;
+
+        try
+        {
+            SingBoxApiClientFactory.Reset();
+            HttpClientFactory.UpdateLocalApi("127.0.0.1", unusedLocalApiPort, MockSingBoxServer.Secret);
+            HttpClientFactory.UpdateLocalNativeApi("127.0.0.1", grpcPort, MockSingBoxServer.Secret);
+
+            manager = new SingBoxManager(fakeBinaryPath, workDir, unusedLocalApiPort);
+            var logReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var modeReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var managerLogs = new ConcurrentQueue<CartonLogEntry>();
+
+            manager.LogReceived += (_, _) => logReceived.TrySetResult(true);
+            manager.ModeChanged += (_, _) => modeReceived.TrySetResult(true);
+            manager.ManagerLogEntryReceived += (_, entry) => managerLogs.Enqueue(entry);
+
+            Assert.True(await manager.StartAsync(configPath), $"StartAsync failed: {manager.State.ErrorMessage}");
+            Assert.Same(logReceived.Task, await Task.WhenAny(logReceived.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+            Assert.Same(modeReceived.Task, await Task.WhenAny(modeReceived.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+
+            await manager.StopAsync();
+            await Task.Delay(300);
+
+            Assert.DoesNotContain(managerLogs, e =>
+                e.Level == CartonLogLevel.Warn &&
+                e.Message.Contains("monitor", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            manager?.Dispose();
+            SingBoxApiClientFactory.Reset();
+            HttpClientFactory.ClearLocalNativeApi();
+            await host.StopAsync();
+            await host.DisposeAsync();
+            TryDeleteDirectory(workDir);
+        }
+    }
+
+    [Fact]
+    public async Task UnexpectedCrashWithSimultaneousGrpcDisconnect_SuppressesMonitorUnavailableFlood()
+    {
+        var (workDir, configPath, fakeBinaryPath, triggerPath) = CreateTestWorkspace(immediateStartupCrash: false);
+        var server = new MockSingBoxServer();
+        server.AddLogMessage(DaemonLogLevel.Info, "INFO[0000] sing-box started");
+
+        var (grpcPort, host) = MockSingBoxServer.Start(server);
+        var unusedLocalApiPort = GetUnusedLoopbackPort();
+        SingBoxManager? manager = null;
+
+        try
+        {
+            SingBoxApiClientFactory.Reset();
+            HttpClientFactory.UpdateLocalApi("127.0.0.1", unusedLocalApiPort, MockSingBoxServer.Secret);
+            HttpClientFactory.UpdateLocalNativeApi("127.0.0.1", grpcPort, MockSingBoxServer.Secret);
+
+            manager = new SingBoxManager(fakeBinaryPath, workDir, unusedLocalApiPort);
+            var logReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var modeReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var errorReached = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var managerLogs = new ConcurrentQueue<CartonLogEntry>();
+
+            manager.LogReceived += (_, _) => logReceived.TrySetResult(true);
+            manager.ModeChanged += (_, _) => modeReceived.TrySetResult(true);
+            manager.ManagerLogEntryReceived += (_, entry) => managerLogs.Enqueue(entry);
+            manager.StatusChanged += (_, status) =>
+            {
+                if (status == ServiceStatus.Error)
+                {
+                    errorReached.TrySetResult(true);
+                }
+            };
+
+            Assert.True(await manager.StartAsync(configPath), $"StartAsync failed: {manager.State.ErrorMessage}");
+            Assert.Same(logReceived.Task, await Task.WhenAny(logReceived.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+            Assert.Same(modeReceived.Task, await Task.WhenAny(modeReceived.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+
+            // Tear down the gRPC server right as the child process begins its crash exit
+            // (after leaving the wait loop) so all streams observe Unavailable concurrently
+            // with Process.Exited, matching a real OS socket teardown on crash.
+            var ackPath = Path.Combine(workDir, "crash.ack");
+            await File.WriteAllTextAsync(triggerPath, "crash", new UTF8Encoding(false));
+            var ackSw = System.Diagnostics.Stopwatch.StartNew();
+            while (!File.Exists(ackPath) && ackSw.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                await Task.Delay(5);
+            }
+            Assert.True(File.Exists(ackPath), "fake sing-box did not reach crash block in time");
+            using (var stopCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50)))
+            {
+                try
+                {
+                    await host.StopAsync(stopCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+
+            Assert.Same(errorReached.Task, await Task.WhenAny(errorReached.Task, Task.Delay(TimeSpan.FromSeconds(15))));
+            await Task.Delay(300);
+
+            Assert.Contains("panic: runtime error: invalid memory address or nil pointer dereference", manager.State.ErrorMessage);
+            Assert.DoesNotContain(managerLogs, e =>
+                e.Level == CartonLogLevel.Warn &&
+                (e.Message.Contains("monitor RPC error", StringComparison.OrdinalIgnoreCase) ||
+                 e.Message.Contains("Log monitor error", StringComparison.OrdinalIgnoreCase)));
+        }
+        finally
+        {
+            manager?.Dispose();
+            SingBoxApiClientFactory.Reset();
+            HttpClientFactory.ClearLocalNativeApi();
+            await host.DisposeAsync();
+            TryDeleteDirectory(workDir);
+        }
+    }
+
+    [Fact]
+    public async Task Monitors_StopOnTerminalUnauthenticatedFailure()
+    {
+        var (workDir, configPath, fakeBinaryPath, _) = CreateTestWorkspace(immediateStartupCrash: false);
+        var server = new MockSingBoxServer { RequireSecret = true };
+        var (grpcPort, host) = MockSingBoxServer.Start(server);
+        var unusedLocalApiPort = GetUnusedLoopbackPort();
+        SingBoxManager? manager = null;
+
+        try
+        {
+            SingBoxApiClientFactory.Reset();
+            HttpClientFactory.UpdateLocalApi("127.0.0.1", unusedLocalApiPort, "wrong-secret");
+            HttpClientFactory.UpdateLocalNativeApi("127.0.0.1", grpcPort, "wrong-secret");
+
+            manager = new SingBoxManager(fakeBinaryPath, workDir, unusedLocalApiPort);
+            var logTerminalSeen = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var statusTerminalSeen = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var managerLogs = new ConcurrentQueue<CartonLogEntry>();
+
+            manager.ManagerLogEntryReceived += (_, entry) =>
+            {
+                managerLogs.Enqueue(entry);
+                if (entry.Level == CartonLogLevel.Warn &&
+                    entry.Message.Contains("Log monitor terminal error, stopping", StringComparison.Ordinal))
+                {
+                    logTerminalSeen.TrySetResult(true);
+                }
+                else if (entry.Level == CartonLogLevel.Warn &&
+                         entry.Message.Contains("Status monitor terminal error, stopping", StringComparison.Ordinal))
+                {
+                    statusTerminalSeen.TrySetResult(true);
+                }
+            };
+
+            Assert.True(await manager.StartAsync(configPath), $"StartAsync failed: {manager.State.ErrorMessage}");
+            Assert.Same(logTerminalSeen.Task, await Task.WhenAny(logTerminalSeen.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+            Assert.Same(statusTerminalSeen.Task, await Task.WhenAny(statusTerminalSeen.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+
+            await Task.Delay(300);
+
+            Assert.Single(managerLogs, e =>
+                e.Level == CartonLogLevel.Warn &&
+                e.Message.Contains("Log monitor terminal error, stopping", StringComparison.Ordinal));
+            Assert.Single(managerLogs, e =>
+                e.Level == CartonLogLevel.Warn &&
+                e.Message.Contains("Status monitor terminal error, stopping", StringComparison.Ordinal));
+        }
+        finally
+        {
+            manager?.Dispose();
+            SingBoxApiClientFactory.Reset();
+            HttpClientFactory.ClearLocalNativeApi();
+            await host.StopAsync();
+            await host.DisposeAsync();
+            TryDeleteDirectory(workDir);
+        }
+    }
+
+    [Fact]
+    public async Task ModeMonitor_ResetsConsecutiveFailuresAfterRecovery()
+    {
+        var (workDir, configPath, fakeBinaryPath, _) = CreateTestWorkspace(immediateStartupCrash: false);
+        var server = new MockSingBoxServer();
+        server.FailNextSubscribeClashMode(1);
+
+        var (grpcPort, host) = MockSingBoxServer.Start(server);
+        var unusedLocalApiPort = GetUnusedLoopbackPort();
+        SingBoxManager? manager = null;
+
+        try
+        {
+            SingBoxApiClientFactory.Reset();
+            HttpClientFactory.UpdateLocalApi("127.0.0.1", unusedLocalApiPort, MockSingBoxServer.Secret);
+            HttpClientFactory.UpdateLocalNativeApi("127.0.0.1", grpcPort, MockSingBoxServer.Secret);
+
+            manager = new SingBoxManager(fakeBinaryPath, workDir, unusedLocalApiPort);
+            var firstWarn = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondWarn = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var modeRecovered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var modeWarnCount = 0;
+
+            manager.ManagerLogEntryReceived += (_, entry) =>
+            {
+                if (entry.Level == CartonLogLevel.Warn &&
+                    entry.Message.Contains("Outbound mode monitor RPC error:", StringComparison.Ordinal))
+                {
+                    if (Interlocked.Increment(ref modeWarnCount) == 1)
+                    {
+                        firstWarn.TrySetResult(true);
+                    }
+                    else
+                    {
+                        secondWarn.TrySetResult(true);
+                    }
+                }
+            };
+            manager.ModeChanged += (_, mode) =>
+            {
+                if (mode == "rule")
+                {
+                    modeRecovered.TrySetResult(true);
+                }
+            };
+
+            Assert.True(await manager.StartAsync(configPath), $"StartAsync failed: {manager.State.ErrorMessage}");
+            Assert.Same(firstWarn.Task, await Task.WhenAny(firstWarn.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+            Assert.Same(modeRecovered.Task, await Task.WhenAny(modeRecovered.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+
+            server.FailActiveClashModeStream();
+            Assert.Same(secondWarn.Task, await Task.WhenAny(secondWarn.Task, Task.Delay(TimeSpan.FromSeconds(10))));
+            Assert.Equal(2, Volatile.Read(ref modeWarnCount));
+        }
+        finally
+        {
+            manager?.Dispose();
+            SingBoxApiClientFactory.Reset();
+            HttpClientFactory.ClearLocalNativeApi();
+            await host.StopAsync();
+            await host.DisposeAsync();
             TryDeleteDirectory(workDir);
         }
     }

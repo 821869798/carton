@@ -67,6 +67,55 @@ public partial class SingBoxManager
         return _monitorCancellation.Token;
     }
 
+    private static readonly TimeSpan MonitorDisconnectGraceDelay = TimeSpan.FromMilliseconds(150);
+
+    private bool IsMonitorSessionEnding(CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested ||
+            _disposed ||
+            _state.Status != ServiceStatus.Running)
+        {
+            return true;
+        }
+
+        var process = _process;
+        if (process != null)
+        {
+            try
+            {
+                if (process.HasExited)
+                {
+                    return true;
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<bool> ShouldSuppressMonitorDisconnectWarningAsync(
+        StatusCode statusCode,
+        int previousConsecutiveFailures,
+        CancellationToken cancellationToken)
+    {
+        if (IsMonitorSessionEnding(cancellationToken))
+        {
+            return true;
+        }
+
+        if (previousConsecutiveFailures == 0 && statusCode == StatusCode.Unavailable)
+        {
+            await DelaySafelyAsync(MonitorDisconnectGraceDelay, cancellationToken).ConfigureAwait(false);
+            return IsMonitorSessionEnding(cancellationToken);
+        }
+
+        return false;
+    }
+
     private void CancelRuntimeMonitors()
     {
         try
@@ -150,8 +199,38 @@ public partial class SingBoxManager
             {
                 break;
             }
+            catch (RpcException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (RpcException e)
+            {
+                if (IsTerminalRpcFailure(e.StatusCode))
+                {
+                    LogWarn($"Log monitor terminal error, stopping: {e.StatusCode} {e.Message}");
+                    break;
+                }
+
+                if (await ShouldSuppressMonitorDisconnectWarningAsync(e.StatusCode, consecutiveFailures, cancellationToken).ConfigureAwait(false))
+                {
+                    break;
+                }
+
+                consecutiveFailures++;
+                if (consecutiveFailures == 1 || consecutiveFailures % 10 == 0)
+                {
+                    LogWarn($"Log monitor RPC error: {e.StatusCode} {e.Message}");
+                }
+
+                await DelaySafelyAsync(TimeSpan.FromSeconds(Math.Min(5, consecutiveFailures)), cancellationToken);
+            }
             catch (Exception e)
             {
+                if (IsMonitorSessionEnding(cancellationToken))
+                {
+                    break;
+                }
+
                 consecutiveFailures++;
                 if (consecutiveFailures == 1 || consecutiveFailures % 10 == 0)
                 {
@@ -241,11 +320,22 @@ public partial class SingBoxManager
             }
             catch (RpcException e)
             {
+                if (IsTerminalRpcFailure(e.StatusCode))
+                {
+                    LogWarn($"Status monitor terminal error, stopping: {e.StatusCode} {e.Message}");
+                    break;
+                }
+
                 if (_process == null &&
                     _state.Status == ServiceStatus.Running &&
                     RuntimeInformation.IsOSPlatform(OSPlatform.Windows) &&
                     !string.IsNullOrWhiteSpace(_windowsElevatedHelperToken) &&
                     await TryHandleWindowsElevatedRuntimeExitAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    break;
+                }
+
+                if (await ShouldSuppressMonitorDisconnectWarningAsync(e.StatusCode, consecutiveFailures, cancellationToken).ConfigureAwait(false))
                 {
                     break;
                 }
@@ -258,12 +348,13 @@ public partial class SingBoxManager
 
                 await DelaySafelyAsync(TimeSpan.FromSeconds(Math.Min(5, consecutiveFailures)), cancellationToken);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
             catch (Exception e)
             {
+                if (IsMonitorSessionEnding(cancellationToken))
+                {
+                    break;
+                }
+
                 consecutiveFailures++;
                 if (consecutiveFailures == 1 || consecutiveFailures % 10 == 0)
                 {
