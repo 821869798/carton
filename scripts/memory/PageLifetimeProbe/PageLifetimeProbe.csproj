@@ -7,6 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../../src/carton.GUI/carton.GUI.csproj" />
-    <PackageReference Include="Avalonia.Headless" Version="[12.2.0]" />
+    <PackageReference Include="Avalonia.Headless" Version="[12.2.1]" />
   </ItemGroup>
 </Project>

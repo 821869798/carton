@@ -65,11 +65,11 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="Avalonia" Version="[12.2.0]" />
-		<PackageReference Include="Avalonia.Desktop" Version="[12.2.0]" />
-		<PackageReference Include="Avalonia.Themes.Fluent2" Version="[12.2.0]" />
-		<PackageReference Include="Avalonia.Controls.ColorPicker" Version="[12.2.0]" />
-		<PackageReference Include="Avalonia.Fonts.Inter" Version="[12.2.0]" />
+		<PackageReference Include="Avalonia" Version="[12.2.1]" />
+		<PackageReference Include="Avalonia.Desktop" Version="[12.2.1]" />
+		<PackageReference Include="Avalonia.Themes.Fluent2" Version="[12.2.1]" />
+		<PackageReference Include="Avalonia.Controls.ColorPicker" Version="[12.2.1]" />
+		<PackageReference Include="Avalonia.Fonts.Inter" Version="[12.2.1]" />
 		<PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
 		<PackageReference Include="NuGet.Versioning" Version="7.6.0" />
 		<PackageReference Include="Velopack" Version="1.2.0" />
