@@ -25,13 +25,9 @@ public partial class AppUpdateCoordinator : ObservableObject
     // Set when the running build was installed by a package manager (deb/rpm/AUR): the
     // upgrade hint then names that package manager instead of the releases page.
     private (string Manager, string? UpgradeCommand)? _packageManagedHint;
-    private bool _suppressChannelNormalization;
     private bool _isCompletionPromptVisible;
     private bool _isLatestAppVersion;
     private DateTimeOffset _lastAppUpdateProgressUiAt = DateTimeOffset.MinValue;
-
-    [ObservableProperty]
-    private string _selectedUpdateChannel = "release";
 
     [ObservableProperty]
     private bool _isCheckingAppUpdate;
@@ -120,38 +116,6 @@ public partial class AppUpdateCoordinator : ObservableObject
     }
     partial void OnLatestAvailableVersionChanged(string value) => OnPropertyChanged(nameof(LatestAvailableVersionDisplay));
 
-    partial void OnSelectedUpdateChannelChanged(string value)
-    {
-        var normalized = NormalizeUpdateChannel(value);
-        if (!string.Equals(value, normalized, StringComparison.Ordinal))
-        {
-            _suppressChannelNormalization = true;
-            SelectedUpdateChannel = normalized;
-            _suppressChannelNormalization = false;
-            return;
-        }
-
-        if (_suppressChannelNormalization)
-        {
-            return;
-        }
-
-        ResetAvailableStateForChannelChange();
-    }
-
-    public void Configure(string channel)
-    {
-        var normalized = NormalizeUpdateChannel(channel);
-        var changed = !string.Equals(SelectedUpdateChannel, normalized, StringComparison.Ordinal);
-        _suppressChannelNormalization = true;
-        SelectedUpdateChannel = normalized;
-        _suppressChannelNormalization = false;
-        if (changed)
-        {
-            ResetAvailableStateForChannelChange();
-        }
-    }
-
     public void RefreshLocalizedTexts()
     {
         if (_isLatestAppVersion)
@@ -217,7 +181,6 @@ public partial class AppUpdateCoordinator : ObservableObject
         }
 
         IsCheckingAppUpdate = true;
-        var checkedChannel = SelectedUpdateChannel;
         ShowStartupUpdateDialog = false;
         _isLatestAppVersion = false;
         AppUpdateStatus = GetString("Settings.Update.Status.Checking", "Checking for updates...");
@@ -235,17 +198,11 @@ public partial class AppUpdateCoordinator : ObservableObject
 
             if (_requiresManualAppUpdate)
             {
-                var latestRelease = await _appUpdateService.GetLatestReleaseInfoAsync(checkedChannel);
-                if (!IsCurrentChannel(checkedChannel))
-                {
-                    return;
-                }
-
+                var latestRelease = await _appUpdateService.GetLatestReleaseInfoAsync();
                 if (latestRelease == null)
                 {
                     ClearAvailableUpdateState();
-                    AppUpdateStatus =
-                        $"{GetString("Settings.Update.Status.Error", "Update failed")}: no release found for channel '{checkedChannel}'";
+                    SetLatestAppUpdateStatus();
                     return;
                 }
 
@@ -271,12 +228,7 @@ public partial class AppUpdateCoordinator : ObservableObject
                 return;
             }
 
-            var result = await _appUpdateService.CheckForUpdatesAsync(checkedChannel);
-            if (!IsCurrentChannel(checkedChannel))
-            {
-                return;
-            }
-
+            var result = await _appUpdateService.CheckForUpdatesAsync();
             if (result == null)
             {
                 if (!TryApplyPendingRestartState())
@@ -309,11 +261,6 @@ public partial class AppUpdateCoordinator : ObservableObject
         }
         catch (Exception ex)
         {
-            if (!IsCurrentChannel(checkedChannel))
-            {
-                return;
-            }
-
             ClearAvailableUpdateState();
             _isLatestAppVersion = false;
             IsAppUpdateReadyToInstall = false;
@@ -379,7 +326,7 @@ public partial class AppUpdateCoordinator : ObservableObject
         var retryDownload = false;
         try
         {
-            await _appUpdateService.DownloadUpdateAsync(_pendingAppUpdate, SelectedUpdateChannel, progress);
+            await _appUpdateService.DownloadUpdateAsync(_pendingAppUpdate, progress);
             _pendingAppUpdate = null;
             IsAppUpdateAvailable = false;
             IsAppUpdateReadyToInstall = true;
@@ -806,22 +753,6 @@ public partial class AppUpdateCoordinator : ObservableObject
         ResetDownloadProgress();
     }
 
-    private void ResetAvailableStateForChannelChange()
-    {
-        ShowStartupUpdateDialog = false;
-        _isLatestAppVersion = false;
-        if (IsDownloadingAppUpdate || IsAppUpdateReadyToInstall)
-        {
-            return;
-        }
-
-        ClearAvailableUpdateState();
-        AppUpdateStatus = string.Empty;
-    }
-
-    private bool IsCurrentChannel(string channel)
-        => string.Equals(SelectedUpdateChannel, channel, StringComparison.OrdinalIgnoreCase);
-
     private void ResetDownloadProgress()
     {
         AppUpdateProgress = 0;
@@ -876,16 +807,6 @@ public partial class AppUpdateCoordinator : ObservableObject
 
         var value = _localizationService.GetString(key);
         return string.Equals(value, key, StringComparison.Ordinal) ? fallback : value;
-    }
-
-    private static string NormalizeUpdateChannel(string? channel)
-    {
-        if (string.Equals(channel, "beta", StringComparison.OrdinalIgnoreCase))
-        {
-            return "beta";
-        }
-
-        return "release";
     }
 
     private static bool IsRemoteVersionNewerThanCurrent(string remoteVersion, string currentVersion)

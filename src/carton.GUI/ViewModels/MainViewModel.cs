@@ -188,8 +188,7 @@ public partial class MainViewModel : ViewModelBase
         _configManager = new ConfigManager(workingDirectory);
         _profileManager = new ProfileManager(workingDirectory, _configManager);
         _preferencesService = App.PreferencesService;
-        var githubUpdateCheckStrategyProvider = new PreferencesGitHubUpdateCheckStrategyProvider(_preferencesService);
-        _kernelManager = new KernelManager(appDataPath, githubUpdateCheckStrategyProvider);
+        _kernelManager = new KernelManager(appDataPath);
         _localizationService = LocalizationService.Instance;
         _localizationService.LanguageChanged += OnLanguageChanged;
         NavigationItems = CreateNavigationItems();
@@ -221,7 +220,7 @@ public partial class MainViewModel : ViewModelBase
             _logStore.AddLog,
             RefreshProfilesPageAsync);
         _lazyGroupsViewModel = new Lazy<GroupsViewModel>(() => new GroupsViewModel(_singBoxManager, _preferencesService));
-        _appUpdateService = new AppUpdateService("https://github.com/821869798/carton", null, _logStore.AddLog, githubUpdateCheckStrategyProvider);
+        _appUpdateService = new AppUpdateService("https://github.com/821869798/carton", _logStore.AddLog);
         _appUpdateCoordinator = new AppUpdateCoordinator(_appUpdateService, _localizationService);
         _appUpdateCoordinator.PropertyChanged += OnAppUpdateCoordinatorPropertyChanged;
         _transientPageUnloadTimer = new DispatcherTimer
@@ -321,7 +320,6 @@ public partial class MainViewModel : ViewModelBase
         _suppressPreferenceUpdates = true;
         SelectedKernelDownloadMirror = _currentPreferences.KernelDownloadMirror;
         _suppressPreferenceUpdates = false;
-        _appUpdateCoordinator.Configure(UpdateChannelToString(_currentPreferences.UpdateChannel));
 
         _localizationService.SetLanguage(_currentPreferences.Language);
         RefreshNavigationItemTitles();
@@ -1243,9 +1241,6 @@ public partial class MainViewModel : ViewModelBase
     }
 
     private static string FormatBytes(long bytes) => FormatHelper.FormatBytes(bytes);
-
-    private static string UpdateChannelToString(AppUpdateChannel channel)
-        => channel == AppUpdateChannel.Beta ? "beta" : "release";
 
     private async Task TryAutoStartAsync()
     {

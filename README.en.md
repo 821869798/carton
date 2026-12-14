@@ -113,7 +113,7 @@ This is intentional because many users strongly dislike third-party GUIs overwri
 - Runtime options for TUN, listen port, LAN access, and log level
 - Real-time traffic, memory usage, session duration, connections, and logs
 - sing-box kernel download, update, custom kernel installation, and kernel switching
-- App update channels, backup export/import, and portable data directory switching
+- In-app updates, backup export/import, and portable data directory switching
 - Chinese and English UI with theme settings
 
 ## Tech Stack

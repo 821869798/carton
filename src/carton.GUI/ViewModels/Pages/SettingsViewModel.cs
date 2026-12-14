@@ -119,9 +119,6 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
     private AccentColorOptionViewModel? _selectedThemeAccentColorOption;
 
     [ObservableProperty]
-    private string _selectedUpdateChannel = "release";
-
-    [ObservableProperty]
     private bool _autoCheckAppUpdates = true;
 
     [ObservableProperty]
@@ -132,9 +129,6 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
 
     [ObservableProperty]
     private string _customUserAgent = string.Empty;
-
-    [ObservableProperty]
-    private GitHubUpdateCheckStrategy _selectedGitHubUpdateCheckStrategy = GitHubUpdateCheckStrategy.ApiThenAtom;
 
     [ObservableProperty]
     private KernelCacheCleanupPolicy _selectedKernelCacheCleanupPolicy = KernelCacheCleanupPolicy.ClearOnChannelChange;
@@ -176,7 +170,6 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
     partial void OnSelectedThemeAccentColorChanged(Color value) => OnThemeAccentColorChanged(value);
     partial void OnSelectedThemeAccentColorOptionChanged(AccentColorOptionViewModel? value) => OnThemeAccentOptionChanged(value);
     partial void OnSelectedLanguageChanged(LanguageOptionViewModel? value) => OnLanguageOptionChanged(value);
-    partial void OnSelectedUpdateChannelChanged(string value) => OnUpdateChannelChanged(value);
     partial void OnAutoCheckAppUpdatesChanged(bool value) => UpdatePreference(p => p.AutoCheckAppUpdates = value);
     partial void OnUseProxyForRemoteConfigUpdatesChanged(bool value) => UpdatePreference(p => p.UseProxyForRemoteConfigUpdates = value);
     partial void OnCustomUserAgentEnabledChanged(bool value)
@@ -191,13 +184,6 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
         }
     }
     partial void OnCustomUserAgentChanged(string value) => UpdatePreference(p => p.CustomUserAgent = value);
-    partial void OnSelectedGitHubUpdateCheckStrategyChanged(GitHubUpdateCheckStrategy value)
-    {
-        _latestVersionMirror = null;
-        UpdatePreference(p => p.GitHubUpdateCheckStrategy = value);
-        ClearPendingKernelPackage();
-        _ = RefreshLatestVersionForSelectedMirrorAsync();
-    }
     partial void OnSelectedKernelCacheCleanupPolicyChanged(KernelCacheCleanupPolicy value) => UpdatePreference(p => p.KernelCacheCleanupPolicy = value);
     partial void OnLoopbackStatusChanged(string value) => OnPropertyChanged(nameof(HasLoopbackStatus));
     partial void OnElevatedTaskStatusChanged(string value) => OnPropertyChanged(nameof(HasElevatedTaskStatus));
@@ -302,9 +288,7 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
         DownloadMirror.Ref1ndTest
     ]);
     public ObservableCollection<KernelCacheCleanupPolicy> KernelCacheCleanupPolicies { get; } = new(Enum.GetValues<KernelCacheCleanupPolicy>());
-    public ObservableCollection<GitHubUpdateCheckStrategy> GitHubUpdateCheckStrategies { get; } = new(Enum.GetValues<GitHubUpdateCheckStrategy>());
     public ObservableCollection<LanguageOptionViewModel> Languages { get; } = new();
-    public ObservableCollection<UpdateChannelOptionViewModel> UpdateChannels { get; } = new();
     public bool IsWindows => RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
     public bool HasLoopbackStatus => !string.IsNullOrWhiteSpace(LoopbackStatus);
     public bool HasElevatedTaskStatus => !string.IsNullOrWhiteSpace(ElevatedTaskStatus);
@@ -327,7 +311,6 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
         InitializePageMetadata("Settings", "Navigation.Settings", "Settings");
         WindowMaterialService.Instance.AvailabilityChanged += OnMaterialAvailabilityChanged;
         InitializeThemes();
-        InitializeUpdateChannels();
     }
 
     public SettingsViewModel(
@@ -357,7 +340,6 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
         _kernelManager.StatusChanged += OnKernelStatusChanged;
         _kernelManager.InstalledKernelChanged += OnInstalledKernelChanged;
         InitializeLanguages();
-        InitializeUpdateChannels();
         UpdateLocalizedTexts();
         if (_localizationService != null)
         {
@@ -427,27 +409,6 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
         }
     }
 
-    private void InitializeUpdateChannels()
-    {
-        UpdateChannels.Clear();
-        UpdateChannels.Add(new UpdateChannelOptionViewModel("release", GetUpdateChannelDisplayName("release")));
-        UpdateChannels.Add(new UpdateChannelOptionViewModel("beta", GetUpdateChannelDisplayName("beta")));
-    }
-
-    private void RefreshUpdateChannelDisplayNames()
-    {
-        if (UpdateChannels.Count == 0)
-        {
-            InitializeUpdateChannels();
-            return;
-        }
-
-        foreach (var option in UpdateChannels)
-        {
-            option.DisplayName = GetUpdateChannelDisplayName(option.Channel);
-        }
-    }
-
     private void UpdateLocalizedTexts()
     {
         if (_localizationService == null)
@@ -463,7 +424,6 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
         }
 
         RefreshThemeDisplayNames();
-        RefreshUpdateChannelDisplayNames();
         OnPropertyChanged(nameof(ThemeAccentSourceDisplay));
     }
 
@@ -516,17 +476,14 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
         SelectedThemeAccent = NormalizeThemeAccent(_currentPreferences.ThemeAccent);
         SelectedThemeAccentColor = Color.Parse(SelectedThemeAccent);
         SelectedLanguage = Languages.FirstOrDefault(l => l.Language == _currentPreferences.Language) ?? Languages.FirstOrDefault();
-        SelectedUpdateChannel = UpdateChannelToString(_currentPreferences.UpdateChannel);
         AutoCheckAppUpdates = _currentPreferences.AutoCheckAppUpdates;
         UseProxyForRemoteConfigUpdates = _currentPreferences.UseProxyForRemoteConfigUpdates;
         CustomUserAgent = _currentPreferences.CustomUserAgent;
         CustomUserAgentEnabled = !string.IsNullOrWhiteSpace(_currentPreferences.CustomUserAgent);
-        SelectedGitHubUpdateCheckStrategy = _currentPreferences.GitHubUpdateCheckStrategy;
         SelectedKernelCacheCleanupPolicy = _currentPreferences.KernelCacheCleanupPolicy;
         SelectedKernelDownloadMirror = _currentPreferences.KernelDownloadMirror;
         IsDataInExeDirectory = File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, carton.Core.Utilities.PathHelper.PortableMarkerFileName));
         _suppressPreferenceUpdates = false;
-        _appUpdate.Configure(SelectedUpdateChannel);
         _localizationService?.SetLanguage(_currentPreferences.Language);
         _themeService?.ApplyAccent(UseSystemThemeAccent, SelectedThemeAccent);
         _startupService?.ApplyStartAtLoginPreference(StartAtLogin, StartHiddenAtLogin);
@@ -1490,12 +1447,10 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
         SelectedThemeAccent = NormalizeThemeAccent(_currentPreferences.ThemeAccent);
         SelectedThemeAccentColor = Color.Parse(SelectedThemeAccent);
         SelectedLanguage = Languages.FirstOrDefault(l => l.Language == _currentPreferences.Language) ?? Languages.FirstOrDefault();
-        SelectedUpdateChannel = UpdateChannelToString(_currentPreferences.UpdateChannel);
         AutoCheckAppUpdates = _currentPreferences.AutoCheckAppUpdates;
         UseProxyForRemoteConfigUpdates = _currentPreferences.UseProxyForRemoteConfigUpdates;
         CustomUserAgent = _currentPreferences.CustomUserAgent;
         CustomUserAgentEnabled = !string.IsNullOrWhiteSpace(_currentPreferences.CustomUserAgent);
-        SelectedGitHubUpdateCheckStrategy = _currentPreferences.GitHubUpdateCheckStrategy;
         SelectedKernelCacheCleanupPolicy = _currentPreferences.KernelCacheCleanupPolicy;
         SelectedKernelDownloadMirror = _currentPreferences.KernelDownloadMirror;
         _suppressPreferenceUpdates = false;
@@ -1575,20 +1530,6 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
 
         _localizationService?.SetLanguage(value.Language);
         UpdatePreference(p => p.Language = value.Language);
-    }
-
-    private void OnUpdateChannelChanged(string value)
-    {
-        var normalized = NormalizeUpdateChannel(value);
-        var parsed = ParseUpdateChannel(normalized);
-        _appUpdate.Configure(normalized);
-        if (_suppressPreferenceUpdates)
-        {
-            _currentPreferences.UpdateChannel = parsed;
-            return;
-        }
-
-        UpdatePreference(p => p.UpdateChannel = parsed);
     }
 
     private void OnThemeChanged(AppTheme value)
@@ -1768,13 +1709,6 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
         return string.IsNullOrWhiteSpace(value) ? fallback : value;
     }
 
-    private string GetUpdateChannelDisplayName(string channel)
-    {
-        return string.Equals(channel, "beta", StringComparison.OrdinalIgnoreCase)
-            ? GetString("Settings.Update.Channel.BetaLabel", "Beta (preview)")
-            : GetString("Settings.Update.Channel.ReleaseLabel", "Release (stable)");
-    }
-
     private string GetThemeDisplayName(AppTheme theme)
     {
         return theme switch
@@ -1818,26 +1752,6 @@ public partial class SettingsViewModel : PageViewModelBase, IDisposable
             _toastWriter?.Invoke($"{GetString("Settings.About.OpenHomepageFailed", "Failed to open homepage")}: {ex.Message}", 3000);
         }
     }
-
-    private static string NormalizeUpdateChannel(string? channel)
-    {
-        if (string.Equals(channel, "beta", StringComparison.OrdinalIgnoreCase))
-        {
-            return "beta";
-        }
-
-        return "release";
-    }
-
-    private static AppUpdateChannel ParseUpdateChannel(string? channel)
-    {
-        return string.Equals(channel, "beta", StringComparison.OrdinalIgnoreCase)
-            ? AppUpdateChannel.Beta
-            : AppUpdateChannel.Release;
-    }
-
-    private static string UpdateChannelToString(AppUpdateChannel channel)
-        => channel == AppUpdateChannel.Beta ? "beta" : "release";
 
     private static string GetLoopbackToolPath()
         => Path.Combine(AppContext.BaseDirectory, "EnableLoopback.exe");
@@ -2389,20 +2303,6 @@ public class LanguageOptionViewModel : ObservableObject
     }
 
     public override string ToString() => DisplayName;
-}
-
-public partial class UpdateChannelOptionViewModel : ObservableObject
-{
-    public string Channel { get; }
-
-    [ObservableProperty]
-    private string _displayName;
-
-    public UpdateChannelOptionViewModel(string channel, string displayName)
-    {
-        Channel = channel;
-        _displayName = displayName;
-    }
 }
 
 public partial class AccentColorOptionViewModel : ObservableObject

@@ -1,5 +1,5 @@
 using System.Net;
-using System.Text.Json;
+using System.Text;
 using carton.Core.Models;
 using carton.Core.Services;
 using Xunit;
@@ -9,184 +9,55 @@ namespace carton.GUI.Tests.Services;
 public sealed class GitHubReleaseSourcesTests
 {
     [Fact]
-    public async Task PreferredSource_UsesApiWhenApiCompletesWithinPreferredWait()
+    public void BuildCandidateUrls_SupportsMirrorFirstAndDirectGitHubPreference()
     {
-        var apiRelease = CreateRelease("v1.2.0");
-        var atomRelease = CreateRelease("v1.1.0");
-        var source = new PreferredGitHubReleaseSource(
-            new FakeReleaseSource(apiRelease, TimeSpan.FromMilliseconds(5)),
-            new FakeReleaseSource(atomRelease, TimeSpan.Zero),
-            TimeSpan.FromMilliseconds(50),
-            TimeSpan.FromSeconds(1));
+        const string githubUrl = "https://github.com/SagerNet/sing-box/releases.atom";
 
-        var release = await source.GetLatestReleaseAsync(wantPrerelease: false);
-
-        Assert.Equal("v1.2.0", release?.Tag);
-    }
-
-    [Fact]
-    public async Task PreferredSource_UsesFallbackWhenApiDoesNotCompleteWithinPreferredWait()
-    {
-        var apiRelease = CreateRelease("v1.2.0");
-        var atomRelease = CreateRelease("v1.1.0");
-        var source = new PreferredGitHubReleaseSource(
-            new FakeReleaseSource(apiRelease, TimeSpan.FromMilliseconds(100)),
-            new FakeReleaseSource(atomRelease, TimeSpan.Zero),
-            TimeSpan.FromMilliseconds(10),
-            TimeSpan.FromSeconds(1));
-
-        var release = await source.GetLatestReleaseAsync(wantPrerelease: false);
-
-        Assert.Equal("v1.1.0", release?.Tag);
-    }
-
-    [Fact]
-    public async Task PreferredSource_WhenApiIsSlow_UsesInstallerAssetFromAtomFallback()
-    {
-        var apiRelease = CreateRelease(
-            "v1.2.0",
-            new GitHubReleaseAssetLookupResult(
-                "carton-1.2.0-win-x64-Setup.exe",
-                "https://github.com/example/project/releases/download/v1.2.0/carton-1.2.0-win-x64-Setup.exe",
-                123));
-        var atomRelease = CreateRelease(
-            "v1.2.0",
-            new GitHubReleaseAssetLookupResult(
-                "carton-1.2.0-win-x64-Setup.exe",
-                "https://github.com/example/project/releases/download/v1.2.0/carton-1.2.0-win-x64-Setup.exe",
-                0));
-        var source = new PreferredGitHubReleaseSource(
-            new FakeReleaseSource(apiRelease, TimeSpan.FromMilliseconds(100)),
-            new FakeReleaseSource(atomRelease, TimeSpan.Zero),
-            TimeSpan.FromMilliseconds(10),
-            TimeSpan.FromSeconds(1));
-
-        var release = await source.GetLatestReleaseAsync(wantPrerelease: false);
-
-        Assert.Equal("v1.2.0", release?.Tag);
-        Assert.Contains(release!.Assets, asset =>
-            asset.Name == "carton-1.2.0-win-x64-Setup.exe");
-    }
-
-    [Fact]
-    public async Task PreferredSource_WhenApiIsRateLimited_AtomStillProvidesInstallerAsset()
-    {
-        const string atom = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <feed xmlns="http://www.w3.org/2005/Atom">
-              <entry>
-                <title>v1.2.0</title>
-                <id>tag:github.com,2008:Repository/1.0.0/v1.2.0</id>
-                <link href="https://github.com/example/project/releases/tag/v1.2.0" />
-                <content type="html">&lt;p&gt;Stable notes&lt;/p&gt;&lt;a href=&quot;https://github.com/example/project/releases/download/v1.2.0/carton-1.2.0-win-x64-Setup.exe&quot;&gt;Download&lt;/a&gt;</content>
-                <published>2026-01-01T03:04:05Z</published>
-              </entry>
-            </feed>
-            """;
-        using var apiHttpClient = new HttpClient(new StatusResponseHandler(HttpStatusCode.Forbidden));
-        using var atomHttpClient = new HttpClient(new StaticResponseHandler(atom));
-        var apiSource = new GitHubApiReleaseSource(apiHttpClient, "example", "project");
-        var source = new PreferredGitHubReleaseSource(
-            apiSource,
-            new GitHubAtomReleaseSource(atomHttpClient, "https://github.com/example/project/releases.atom"),
-            TimeSpan.FromMilliseconds(10),
-            TimeSpan.FromSeconds(1));
-
-        var release = await source.GetLatestReleaseAsync(wantPrerelease: false);
-        var hydratedRelease = await apiSource.GetReleaseByTagAsync(release!.Tag);
-
-        Assert.Equal("v1.2.0", release.Tag);
-        var installerAsset = Assert.Single(release.Assets);
-        Assert.Equal("carton-1.2.0-win-x64-Setup.exe", installerAsset.Name);
         Assert.Equal(
-            "https://github.com/example/project/releases/download/v1.2.0/carton-1.2.0-win-x64-Setup.exe",
-            installerAsset.DownloadUrl);
-        Assert.Equal(0, installerAsset.Size);
-        Assert.Null(hydratedRelease);
-    }
+            [
+                "https://gh-proxy.com/https://github.com/SagerNet/sing-box/releases.atom",
+                "https://gh-proxy.org/https://github.com/SagerNet/sing-box/releases.atom",
+                githubUrl
+            ],
+            GitHubMirrorHelper.BuildCandidateUrls(githubUrl));
 
-    [Fact]
-    public async Task PreferredSource_ApiOnlyStrategyDoesNotUseFallback()
-    {
-        var apiRelease = CreateRelease("v1.2.0");
-        var fallbackSource = new CountingReleaseSource(CreateRelease("v1.1.0"), TimeSpan.Zero);
-        var source = new PreferredGitHubReleaseSource(
-            new FakeReleaseSource(apiRelease, TimeSpan.Zero),
-            fallbackSource,
-            TimeSpan.FromMilliseconds(10),
-            TimeSpan.FromSeconds(1),
-            new StaticGitHubUpdateCheckStrategyProvider(GitHubUpdateCheckStrategy.ApiOnly));
+        Assert.Equal(
+            [
+                githubUrl,
+                "https://gh-proxy.com/https://github.com/SagerNet/sing-box/releases.atom",
+                "https://gh-proxy.org/https://github.com/SagerNet/sing-box/releases.atom"
+            ],
+            GitHubMirrorHelper.BuildCandidateUrls("https://gh-proxy.com/" + githubUrl, preferDirectGitHub: true));
 
-        var release = await source.GetLatestReleaseAsync(wantPrerelease: false);
-
-        Assert.Equal("v1.2.0", release?.Tag);
-        Assert.Equal(0, fallbackSource.CallCount);
-    }
-
-    [Fact]
-    public async Task PreferredSource_CancelsFallbackWhenApiWins()
-    {
-        var fallbackSource = new CancellableReleaseSource(CreateRelease("v1.1.0"));
-        var source = new PreferredGitHubReleaseSource(
-            new FakeReleaseSource(CreateRelease("v1.2.0"), TimeSpan.Zero),
-            fallbackSource,
-            TimeSpan.FromMilliseconds(50),
-            TimeSpan.FromSeconds(1));
-
-        var release = await source.GetLatestReleaseAsync(wantPrerelease: false);
-
-        Assert.Equal("v1.2.0", release?.Tag);
-        Assert.True(fallbackSource.WasCanceled);
-    }
-
-    [Fact]
-    public void Preferences_SerializesGitHubUpdateCheckStrategyAsNumber()
-    {
-        var preferences = new AppPreferences
-        {
-            GitHubUpdateCheckStrategy = GitHubUpdateCheckStrategy.ApiOnly
-        };
-
-        var json = JsonSerializer.Serialize(
-            preferences,
-            new JsonSerializerOptions
-            {
-                PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-            });
-
-        using var document = JsonDocument.Parse(json);
-        var strategyProperty = document.RootElement.EnumerateObject()
-            .Single(property => string.Equals(
-                property.Name,
-                nameof(AppPreferences.GitHubUpdateCheckStrategy),
-                StringComparison.OrdinalIgnoreCase));
-
-        Assert.Equal(JsonValueKind.Number, strategyProperty.Value.ValueKind);
-        Assert.Equal(1, strategyProperty.Value.GetInt32());
+        const string loopbackUrl = "http://127.0.0.1:8080/releases.atom";
+        Assert.Equal([loopbackUrl], GitHubMirrorHelper.BuildCandidateUrls(loopbackUrl, preferDirectGitHub: true));
     }
 
     [Fact]
     public async Task AtomSource_ReturnsFirstReleaseMatchingChannel()
     {
-        using var httpClient = new HttpClient(new StaticResponseHandler("""
-            <?xml version="1.0" encoding="UTF-8"?>
-            <feed xmlns="http://www.w3.org/2005/Atom">
-              <entry>
-                <title>v2.0.0-rc.1</title>
-                <id>tag:github.com,2008:Repository/1.0.0/v2.0.0-rc.1</id>
-                <link href="https://github.com/example/project/releases/tag/v2.0.0-rc.1" />
-                <content type="html">&lt;p&gt;Preview&lt;br/&gt;notes&lt;/p&gt;</content>
-                <published>2026-01-02T03:04:05Z</published>
-              </entry>
-              <entry>
-                <title>v1.9.0</title>
-                <id>tag:github.com,2008:Repository/1.0.0/v1.9.0</id>
-                <link href="https://github.com/example/project/releases/tag/v1.9.0" />
-                <summary>Stable notes</summary>
-                <published>2026-01-01T03:04:05Z</published>
-              </entry>
-            </feed>
-            """));
+        using var httpClient = new HttpClient(new DelegateHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <feed xmlns="http://www.w3.org/2005/Atom">
+                  <entry>
+                    <title>v2.0.0-rc.1</title>
+                    <id>tag:github.com,2008:Repository/1.0.0/v2.0.0-rc.1</id>
+                    <link href="https://github.com/example/project/releases/tag/v2.0.0-rc.1" />
+                    <content type="html">&lt;p&gt;Preview&lt;br/&gt;notes&lt;/p&gt;</content>
+                    <published>2026-01-02T03:04:05Z</published>
+                  </entry>
+                  <entry>
+                    <title>v1.9.0</title>
+                    <id>tag:github.com,2008:Repository/1.0.0/v1.9.0</id>
+                    <link href="https://github.com/example/project/releases/tag/v1.9.0" />
+                    <summary>Stable notes</summary>
+                    <published>2026-01-01T03:04:05Z</published>
+                  </entry>
+                </feed>
+                """, Encoding.UTF8, "application/atom+xml")
+        }));
         var source = new GitHubAtomReleaseSource(httpClient, "https://github.com/example/project/releases.atom");
 
         var stable = await source.GetLatestReleaseAsync(wantPrerelease: false);
@@ -199,131 +70,391 @@ public sealed class GitHubReleaseSourcesTests
         Assert.Contains("Preview", prerelease?.Body);
     }
 
-    private static GitHubReleaseLookupResult CreateRelease(
-        string tag,
-        params GitHubReleaseAssetLookupResult[] assets)
-        => new(
-            tag,
-            GitHubReleaseLookup.NormalizeVersion(tag),
-            GitHubReleaseLookup.IsLikelyPrereleaseTag(tag),
-            tag,
-            string.Empty,
-            assets,
-            DateTimeOffset.MinValue);
-
-    private sealed class FakeReleaseSource : IGitHubReleaseSource
+    [Fact]
+    public async Task AtomSource_RejectsProxyHtmlAndFailsOverToNextMirror()
     {
-        private readonly GitHubReleaseLookupResult? _release;
-        private readonly TimeSpan _delay;
+        var requestedUrls = new List<string>();
+        const string atom = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <entry>
+                <title>v1.14.9</title>
+                <id>tag:github.com,2008:Repository/1.0.0/v1.14.9</id>
+                <link href="https://github.com/SagerNet/sing-box/releases/tag/v1.14.9" />
+              </entry>
+            </feed>
+            """;
 
-        public FakeReleaseSource(GitHubReleaseLookupResult? release, TimeSpan delay)
+        using var httpClient = new HttpClient(new DelegateHandler(request =>
         {
-            _release = release;
-            _delay = delay;
-        }
+            var url = request.RequestUri!.ToString();
+            requestedUrls.Add(url);
 
-        public async Task<GitHubReleaseLookupResult?> GetLatestReleaseAsync(
-            bool wantPrerelease,
-            CancellationToken cancellationToken = default)
-        {
-            if (_delay > TimeSpan.Zero)
+            if (url.StartsWith(GitHubMirrorHelper.GhProxyComPrefix, StringComparison.OrdinalIgnoreCase))
             {
-                await Task.Delay(_delay, cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("<html><body>Proxy landing page</body></html>", Encoding.UTF8, "text/html")
+                };
             }
 
-            return _release;
+            if (url.StartsWith(GitHubMirrorHelper.GhProxyOrgPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(atom, Encoding.UTF8, "application/atom+xml")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.BadGateway);
+        }));
+
+        var source = new GitHubAtomReleaseSource(httpClient, "https://github.com/SagerNet/sing-box/releases.atom");
+        var release = await source.GetLatestReleaseAsync(wantPrerelease: false);
+
+        Assert.Equal("v1.14.9", release?.Tag);
+        Assert.Equal(2, requestedUrls.Count);
+        Assert.StartsWith(GitHubMirrorHelper.GhProxyComPrefix, requestedUrls[0]);
+        Assert.StartsWith(GitHubMirrorHelper.GhProxyOrgPrefix, requestedUrls[1]);
+    }
+
+    [Fact]
+    public async Task AtomSource_PaginatesWithAfterWhenFirstPageHasOnlyPrereleases()
+    {
+        var requestedUrls = new List<string>();
+        using var httpClient = new HttpClient(new DelegateHandler(request =>
+        {
+            var url = request.RequestUri!.ToString();
+            requestedUrls.Add(url);
+
+            if (url.Contains("?after=v1.15.0-alpha.1", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""
+                        <?xml version="1.0" encoding="UTF-8"?>
+                        <feed xmlns="http://www.w3.org/2005/Atom">
+                          <entry>
+                            <title>v1.14.9</title>
+                            <id>tag:github.com,2008:Repository/1.0.0/v1.14.9</id>
+                            <link href="https://github.com/SagerNet/sing-box/releases/tag/v1.14.9" />
+                          </entry>
+                        </feed>
+                        """, Encoding.UTF8, "application/atom+xml")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <feed xmlns="http://www.w3.org/2005/Atom">
+                      <entry>
+                        <title>v1.15.0-alpha.1</title>
+                        <id>tag:github.com,2008:Repository/1.0.0/v1.15.0-alpha.1</id>
+                        <link href="https://github.com/SagerNet/sing-box/releases/tag/v1.15.0-alpha.1" />
+                      </entry>
+                    </feed>
+                    """, Encoding.UTF8, "application/atom+xml")
+            };
+        }));
+
+        var source = new GitHubAtomReleaseSource(httpClient, "https://github.com/SagerNet/sing-box/releases.atom");
+        var stable = await source.GetLatestReleaseAsync(wantPrerelease: false);
+
+        Assert.Equal("v1.14.9", stable?.Tag);
+        Assert.Equal(2, requestedUrls.Count);
+        Assert.Contains("?after=v1.15.0-alpha.1", requestedUrls[1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task KernelManager_GetLatestVersionAsync_SkipsTagWithoutPublishedArchiveWithoutCallingGitHubApi()
+    {
+        var requestedUrls = new List<string>();
+        const string atom = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <entry>
+                <title>1.14.10</title>
+                <id>tag:github.com,2008:Repository/509091576/v1.14.10</id>
+                <link href="https://github.com/SagerNet/sing-box/releases/tag/v1.14.10" />
+              </entry>
+              <entry>
+                <title>1.14.9</title>
+                <id>tag:github.com,2008:Repository/509091576/v1.14.9</id>
+                <link href="https://github.com/SagerNet/sing-box/releases/tag/v1.14.9" />
+              </entry>
+            </feed>
+            """;
+
+        using var httpClient = new HttpClient(new DelegateHandler(request =>
+        {
+            var url = request.RequestUri!.ToString();
+            requestedUrls.Add(url);
+            Assert.DoesNotContain("api.github.com", url, StringComparison.OrdinalIgnoreCase);
+
+            if (url.EndsWith("/releases.atom", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(atom, Encoding.UTF8, "application/atom+xml")
+                };
+            }
+
+            if (request.Method == HttpMethod.Head && url.Contains("/v1.14.10/", StringComparison.Ordinal))
+            {
+                var notFound = new HttpResponseMessage(HttpStatusCode.NotFound);
+                notFound.Headers.Add("x-github-request-id", "test-request-id");
+                return notFound;
+            }
+
+            if (request.Method == HttpMethod.Head && url.Contains("/v1.14.9/", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent([])
+                    {
+                        Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream") }
+                    }
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.BadGateway);
+        }));
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"carton-km-atom-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var manager = new KernelManager(tempDir, httpClient);
+            var latest = await manager.GetLatestVersionAsync(DownloadMirror.GhProxy);
+
+            Assert.Equal("v1.14.9", latest);
+            Assert.Contains(requestedUrls, url => url.StartsWith(GitHubMirrorHelper.GhProxyComPrefix, StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(requestedUrls, url => url.Contains("/v1.14.10/", StringComparison.Ordinal));
+            Assert.Contains(requestedUrls, url => url.Contains("/v1.14.9/", StringComparison.Ordinal));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
         }
     }
 
-    private sealed class CountingReleaseSource : IGitHubReleaseSource
+    [Fact]
+    public async Task KernelManager_GetLatestVersionAsync_Ref1ndSkipsTagWithoutPublishedArchive()
     {
-        private readonly GitHubReleaseLookupResult? _release;
-        private readonly TimeSpan _delay;
+        const string atom = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <entry>
+                <title>v1.15.0-beta.2-reF1nd</title>
+                <id>tag:github.com,2008:Repository/1187150850/v1.15.0-beta.2-reF1nd</id>
+                <link href="https://github.com/reF1nd/sing-box-releases/releases/tag/v1.15.0-beta.2-reF1nd" />
+              </entry>
+              <entry>
+                <title>v1.15.0-beta.1-reF1nd</title>
+                <id>tag:github.com,2008:Repository/1187150850/v1.15.0-beta.1-reF1nd</id>
+                <link href="https://github.com/reF1nd/sing-box-releases/releases/tag/v1.15.0-beta.1-reF1nd" />
+              </entry>
+              <entry>
+                <title>v1.14.9-reF1nd</title>
+                <id>tag:github.com,2008:Repository/1187150850/v1.14.9-reF1nd</id>
+                <link href="https://github.com/reF1nd/sing-box-releases/releases/tag/v1.14.9-reF1nd" />
+              </entry>
+            </feed>
+            """;
 
-        public CountingReleaseSource(GitHubReleaseLookupResult? release, TimeSpan delay)
+        using var httpClient = new HttpClient(new DelegateHandler(request =>
         {
-            _release = release;
-            _delay = delay;
-        }
-
-        public int CallCount { get; private set; }
-
-        public async Task<GitHubReleaseLookupResult?> GetLatestReleaseAsync(
-            bool wantPrerelease,
-            CancellationToken cancellationToken = default)
-        {
-            CallCount++;
-            if (_delay > TimeSpan.Zero)
+            var url = request.RequestUri!.ToString();
+            if (url.EndsWith("/releases.atom", StringComparison.OrdinalIgnoreCase))
             {
-                await Task.Delay(_delay, cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(atom, Encoding.UTF8, "application/atom+xml")
+                };
             }
 
-            return _release;
+            if (request.Method == HttpMethod.Head && url.Contains("/v1.15.0-beta.2-reF1nd/", StringComparison.Ordinal))
+            {
+                var notFound = new HttpResponseMessage(HttpStatusCode.NotFound);
+                notFound.Headers.Add("x-github-request-id", "test-request-id");
+                return notFound;
+            }
+
+            if (request.Method == HttpMethod.Head &&
+                (url.Contains("/v1.15.0-beta.1-reF1nd/", StringComparison.Ordinal) ||
+                 url.Contains("/v1.14.9-reF1nd/", StringComparison.Ordinal)))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent([])
+                    {
+                        Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream") }
+                    }
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.BadGateway);
+        }));
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"carton-km-ref1nd-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var manager = new KernelManager(tempDir, httpClient);
+            Assert.Equal("v1.15.0-beta.1-reF1nd", await manager.GetLatestVersionAsync(DownloadMirror.Ref1ndTest));
+            Assert.Equal("v1.14.9-reF1nd", await manager.GetLatestVersionAsync(DownloadMirror.Ref1ndStable));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
         }
     }
 
-    private sealed class CancellableReleaseSource : IGitHubReleaseSource
+    [Theory]
+    [InlineData(HttpStatusCode.MethodNotAllowed)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.NotImplemented)]
+    public async Task KernelManager_GetLatestVersionAsync_FallsBackToRangeGetWhenHeadIsRejected(HttpStatusCode headStatus)
     {
-        private readonly GitHubReleaseLookupResult? _release;
+        var sawRangeGet = false;
+        const string atom = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <entry>
+                <title>1.14.9</title>
+                <id>tag:github.com,2008:Repository/509091576/v1.14.9</id>
+                <link href="https://github.com/SagerNet/sing-box/releases/tag/v1.14.9" />
+              </entry>
+            </feed>
+            """;
 
-        public CancellableReleaseSource(GitHubReleaseLookupResult? release)
+        using var httpClient = new HttpClient(new DelegateHandler(request =>
         {
-            _release = release;
-        }
-
-        public bool WasCanceled { get; private set; }
-
-        public async Task<GitHubReleaseLookupResult?> GetLatestReleaseAsync(
-            bool wantPrerelease,
-            CancellationToken cancellationToken = default)
-        {
-            try
+            var url = request.RequestUri!.ToString();
+            if (url.EndsWith("/releases.atom", StringComparison.OrdinalIgnoreCase))
             {
-                await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken);
-                return _release;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(atom, Encoding.UTF8, "application/atom+xml")
+                };
             }
-            catch (OperationCanceledException)
+
+            if (request.Method == HttpMethod.Head)
             {
-                WasCanceled = true;
-                throw;
+                return new HttpResponseMessage(headStatus);
+            }
+
+            if (request.Method == HttpMethod.Get && request.Headers.Range?.Ranges.Count > 0)
+            {
+                sawRangeGet = true;
+                return new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent([1])
+                    {
+                        Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream") }
+                    }
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.BadRequest);
+        }));
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"carton-km-range-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var manager = new KernelManager(tempDir, httpClient);
+            var latest = await manager.GetLatestVersionAsync(DownloadMirror.GhProxy);
+
+            Assert.Equal("v1.14.9", latest);
+            Assert.True(sawRangeGet);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
             }
         }
     }
 
-    private sealed class StaticResponseHandler : HttpMessageHandler
+    [Fact]
+    public async Task KernelManager_GetLatestVersionAsync_AbortsFastWhenAllMirrorsUnreachable()
     {
-        private readonly string _content;
+        var probedTags = new List<string>();
+        const string atom = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <entry>
+                <title>1.14.10</title>
+                <id>tag:github.com,2008:Repository/509091576/v1.14.10</id>
+                <link href="https://github.com/SagerNet/sing-box/releases/tag/v1.14.10" />
+              </entry>
+              <entry>
+                <title>1.14.9</title>
+                <id>tag:github.com,2008:Repository/509091576/v1.14.9</id>
+                <link href="https://github.com/SagerNet/sing-box/releases/tag/v1.14.9" />
+              </entry>
+            </feed>
+            """;
 
-        public StaticResponseHandler(string content)
+        using var httpClient = new HttpClient(new DelegateHandler(request =>
         {
-            _content = content;
+            var url = request.RequestUri!.ToString();
+            if (url.EndsWith("/releases.atom", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(atom, Encoding.UTF8, "application/atom+xml")
+                };
+            }
+
+            probedTags.Add(url);
+            throw new HttpRequestException("Simulated network offline");
+        }));
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"carton-km-offline-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var manager = new KernelManager(tempDir, httpClient);
+            var latest = await manager.GetLatestVersionAsync(DownloadMirror.GhProxy);
+
+            Assert.Null(latest);
+            Assert.All(probedTags, url => Assert.Contains("/v1.14.10/", url, StringComparison.Ordinal));
+            Assert.DoesNotContain(probedTags, url => url.Contains("/v1.14.9/", StringComparison.Ordinal));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    private sealed class DelegateHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+
+        public DelegateHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+        {
+            _responder = responder;
         }
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(_content)
-            });
-        }
-    }
-
-    private sealed class StatusResponseHandler : HttpMessageHandler
-    {
-        private readonly HttpStatusCode _statusCode;
-
-        public StatusResponseHandler(HttpStatusCode statusCode)
-        {
-            _statusCode = statusCode;
-        }
-
-        protected override Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request,
-            CancellationToken cancellationToken)
-        {
-            return Task.FromResult(new HttpResponseMessage(_statusCode));
+            return Task.FromResult(_responder(request));
         }
     }
 }
