@@ -613,26 +613,6 @@
         <Border Classes="settingsItem">
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
             <StackPanel Spacing="3">
-              <TextBlock Classes="settingsTitle" Text="{DynamicResource Settings.General.GitHubUpdateCheckStrategy}"/>
-              <TextBlock Classes="settingsDescription" Text="{DynamicResource Settings.General.GitHubUpdateCheckStrategy.Description}"/>
-            </StackPanel>
-            <ComboBox Grid.Column="1"
-                      Classes="settingsAction"
-                      MinWidth="220"
-                      ItemsSource="{Binding GitHubUpdateCheckStrategies}"
-                      SelectedItem="{Binding SelectedGitHubUpdateCheckStrategy}"
-                      VerticalAlignment="Center">
-              <ComboBox.ItemTemplate>
-                <DataTemplate>
-                  <TextBlock Text="{Binding Converter={StaticResource GitHubUpdateCheckStrategyDisplayConverter}}"/>
-                </DataTemplate>
-              </ComboBox.ItemTemplate>
-            </ComboBox>
-          </Grid>
-        </Border>
-        <Border Classes="settingsItem">
-          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
-            <StackPanel Spacing="3">
               <TextBlock Classes="settingsTitle" Text="{DynamicResource Settings.General.RemoteConfigProxy}"/>
               <TextBlock Classes="settingsDescription" Text="{DynamicResource Settings.General.RemoteConfigProxy.Description}"/>
             </StackPanel>
@@ -696,22 +676,6 @@
       <TextBlock Classes="settingsSectionTitle" Text="{DynamicResource Settings.Section.Update}"/>
 
       <StackPanel Spacing="6">
-        <Border Classes="settingsItem">
-          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
-            <TextBlock Classes="settingsTitle" Text="{DynamicResource Settings.Update.Channel}"/>
-            <ComboBox Grid.Column="1"
-                      Classes="settingsAction"
-                      ItemsSource="{Binding UpdateChannels}"
-                      SelectedValue="{Binding SelectedUpdateChannel}"
-                      SelectedValueBinding="{Binding Channel}">
-              <ComboBox.ItemTemplate>
-                <DataTemplate>
-                  <TextBlock Text="{Binding DisplayName}"/>
-                </DataTemplate>
-              </ComboBox.ItemTemplate>
-            </ComboBox>
-          </Grid>
-        </Border>
         <Border Classes="settingsItem">
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
             <TextBlock Classes="settingsTitle" Text="{DynamicResource Settings.Update.AutoCheck}"/>

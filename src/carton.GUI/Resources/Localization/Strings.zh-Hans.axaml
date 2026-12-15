@@ -228,10 +228,6 @@
 	<x:String x:Key="Settings.General.AutoDisconnectConnectionsOnNodeSwitch">切换节点时自动断开连接 (额外请求api打断)</x:String>
 	<x:String x:Key="Settings.General.SaveWindowPlacement">记住窗口大小和位置</x:String>
 	<x:String x:Key="Settings.General.SaveWindowPlacement.Description">下次启动时恢复主窗口；如果位置超出屏幕，会重置为默认大小。</x:String>
-	<x:String x:Key="Settings.General.GitHubUpdateCheckStrategy">GitHub 检查更新策略</x:String>
-	<x:String x:Key="Settings.General.GitHubUpdateCheckStrategy.Description">影响 Carton 应用和内核的更新检查。</x:String>
-	<x:String x:Key="Settings.General.GitHubUpdateCheckStrategy.ApiThenAtom">优先 API，保底 releases.atom</x:String>
-	<x:String x:Key="Settings.General.GitHubUpdateCheckStrategy.ApiOnly">仅 API</x:String>
 	<x:String x:Key="Settings.General.UwpLoopback.Title">UWP 代理回环</x:String>
 	<x:String x:Key="Settings.General.UwpLoopback.Description">启动回环解锁工具，让 UWP 应用可以访问本地代理。</x:String>
 	<x:String x:Key="Settings.General.UwpLoopback.Action">打开工具</x:String>
@@ -241,12 +237,9 @@
 	<x:String x:Key="Settings.General.UwpLoopback.Failed">启动回环解锁工具失败</x:String>
 
 	<x:String x:Key="Settings.Section.Update">应用更新</x:String>
-	<x:String x:Key="Settings.Update.Channel">更新通道</x:String>
 	<x:String x:Key="Settings.Update.CurrentVersion">当前版本</x:String>
 	<x:String x:Key="Settings.Update.LatestVersion">最新可用</x:String>
 	<x:String x:Key="Settings.Update.AutoCheck">启动时自动检查更新</x:String>
-	<x:String x:Key="Settings.Update.Channel.ReleaseLabel">稳定通道</x:String>
-	<x:String x:Key="Settings.Update.Channel.BetaLabel">测试通道</x:String>
 	<x:String x:Key="Settings.Update.Check">检查更新</x:String>
 	<x:String x:Key="Settings.Update.Download">下载更新</x:String>
 	<x:String x:Key="Settings.Update.Apply">重启并应用</x:String>

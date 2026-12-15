@@ -29,7 +29,6 @@ public class AppPreferences
     public bool SaveWindowPlacement { get; set; }
     public bool UseProxyForRemoteConfigUpdates { get; set; }
     public string CustomUserAgent { get; set; } = string.Empty;
-    public GitHubUpdateCheckStrategy GitHubUpdateCheckStrategy { get; set; } = GitHubUpdateCheckStrategy.ApiThenAtom;
     public KernelCacheCleanupPolicy KernelCacheCleanupPolicy { get; set; } = KernelCacheCleanupPolicy.ClearOnChannelChange;
     public KernelInstallChannel? LastInstalledKernelChannel { get; set; }
     public WindowMaterial WindowMaterial { get; set; } = WindowMaterial.Solid;
@@ -37,7 +36,6 @@ public class AppPreferences
     public bool UseSystemThemeAccent { get; set; } = true;
     public string ThemeAccent { get; set; } = "#FF0078D7";
     public AppLanguage Language { get; set; } = AppLanguage.English;
-    public AppUpdateChannel UpdateChannel { get; set; } = AppUpdateChannel.Release;
     public DownloadMirror KernelDownloadMirror { get; set; } = DownloadMirror.GitHub;
     public bool AutoCheckAppUpdates { get; set; } = true;
 
@@ -56,12 +54,6 @@ public enum KernelCacheCleanupPolicy
 {
     ClearOnChannelChange = 0,
     Never = 1
-}
-
-public enum GitHubUpdateCheckStrategy
-{
-    ApiThenAtom = 0,
-    ApiOnly = 1
 }
 
 public enum KernelInstallChannel
@@ -100,10 +92,4 @@ public enum AppLanguage
 {
     English,
     SimplifiedChinese
-}
-
-public enum AppUpdateChannel
-{
-    Release,
-    Beta
 }

@@ -18,12 +18,16 @@
     </PackageReference>
     <PackageReference Include="Grpc.AspNetCore.Server" Version="2.85.0" />
     <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="10.0.16" />
+    <PackageReference Include="NuGet.Versioning" Version="7.6.0" />
+    <PackageReference Include="Velopack" Version="1.2.0" />
   </ItemGroup>
 
   <ItemGroup>
     <!-- KernelLogCleaner is NOT linked here: it is public in the referenced carton.Core
          assembly, and linking it as source too made every use site ambiguous (CS0436,
          "type conflicts with the imported type"). Use the project reference instead. -->
+    <Compile Include="..\carton.GUI\Services\AppUpdateService.cs" Link="Services\AppUpdateService.cs" />
+    <Compile Include="..\carton.GUI\Services\VelopackAcceleratedFileDownloader.cs" Link="Services\VelopackAcceleratedFileDownloader.cs" />
     <Compile Include="..\carton.GUI\Services\WindowMaterialService.cs" Link="Production\WindowMaterialService.cs" />
     <Compile Include="..\carton.GUI\Services\CartonAccentPalette.cs" Link="Services\CartonAccentPalette.cs" />
     <Compile Include="..\carton.GUI\ViewModels\Pages\ConnectionsViewModel.cs" Link="Production\ConnectionsViewModel.cs" />

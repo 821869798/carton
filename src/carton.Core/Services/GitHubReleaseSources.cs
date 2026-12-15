@@ -1,47 +1,69 @@
 using System.Globalization;
 using System.Net;
-using System.Text.Json;
+using System.Net.Http.Headers;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
-using carton.Core.Models;
 
 namespace carton.Core.Services;
 
-public interface IGitHubUpdateCheckStrategyProvider
+public static class GitHubMirrorHelper
 {
-    GitHubUpdateCheckStrategy GetStrategy();
-}
+    public const string GhProxyComPrefix = "https://gh-proxy.com/";
+    public const string GhProxyOrgPrefix = "https://gh-proxy.org/";
 
-public sealed class StaticGitHubUpdateCheckStrategyProvider : IGitHubUpdateCheckStrategyProvider
-{
-    private readonly GitHubUpdateCheckStrategy _strategy;
-
-    public StaticGitHubUpdateCheckStrategyProvider(GitHubUpdateCheckStrategy strategy)
+    public static bool IsMirrorUrl(string? url)
     {
-        _strategy = strategy;
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return false;
+        }
+
+        var trimmed = url.Trim();
+        return trimmed.StartsWith(GhProxyComPrefix, StringComparison.OrdinalIgnoreCase) ||
+               trimmed.StartsWith(GhProxyOrgPrefix, StringComparison.OrdinalIgnoreCase);
     }
 
-    public GitHubUpdateCheckStrategy GetStrategy() => _strategy;
-}
-
-public sealed class PreferencesGitHubUpdateCheckStrategyProvider : IGitHubUpdateCheckStrategyProvider
-{
-    private readonly IPreferencesService _preferencesService;
-
-    public PreferencesGitHubUpdateCheckStrategyProvider(IPreferencesService preferencesService)
+    public static IReadOnlyList<string> BuildCandidateUrls(string originalUrl, bool preferDirectGitHub = false)
     {
-        _preferencesService = preferencesService;
+        if (string.IsNullOrWhiteSpace(originalUrl))
+        {
+            return [];
+        }
+
+        var trimmed = originalUrl.Trim();
+        var canonicalUrl = StripMirrorPrefix(trimmed);
+        if (!canonicalUrl.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase))
+        {
+            return [trimmed];
+        }
+
+        return preferDirectGitHub
+            ? [
+                canonicalUrl,
+                $"{GhProxyComPrefix}{canonicalUrl}",
+                $"{GhProxyOrgPrefix}{canonicalUrl}"
+            ]
+            : [
+                $"{GhProxyComPrefix}{canonicalUrl}",
+                $"{GhProxyOrgPrefix}{canonicalUrl}",
+                canonicalUrl
+            ];
     }
 
-    public GitHubUpdateCheckStrategy GetStrategy()
-        => _preferencesService.Load().GitHubUpdateCheckStrategy;
-}
+    private static string StripMirrorPrefix(string url)
+    {
+        if (url.StartsWith(GhProxyComPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return url[GhProxyComPrefix.Length..];
+        }
 
-public interface IGitHubReleaseSource
-{
-    Task<GitHubReleaseLookupResult?> GetLatestReleaseAsync(
-        bool wantPrerelease,
-        CancellationToken cancellationToken = default);
+        if (url.StartsWith(GhProxyOrgPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return url[GhProxyOrgPrefix.Length..];
+        }
+
+        return url;
+    }
 }
 
 public sealed record GitHubReleaseLookupResult(
@@ -58,333 +80,138 @@ public sealed record GitHubReleaseAssetLookupResult(
     string DownloadUrl,
     long Size);
 
-public sealed class PreferredGitHubReleaseSource : IGitHubReleaseSource
+public sealed class GitHubAtomReleaseSource
 {
-    private readonly IGitHubReleaseSource _apiSource;
-    private readonly IGitHubReleaseSource _fallbackSource;
-    private readonly TimeSpan _apiPreferredWait;
-    private readonly TimeSpan _sourceTimeout;
-    private readonly IGitHubUpdateCheckStrategyProvider _strategyProvider;
-    private readonly Action<string>? _log;
-
-    public PreferredGitHubReleaseSource(
-        IGitHubReleaseSource apiSource,
-        IGitHubReleaseSource fallbackSource,
-        TimeSpan apiPreferredWait,
-        TimeSpan sourceTimeout,
-        IGitHubUpdateCheckStrategyProvider? strategyProvider = null,
-        Action<string>? log = null)
-    {
-        _apiSource = apiSource;
-        _fallbackSource = fallbackSource;
-        _apiPreferredWait = apiPreferredWait;
-        _sourceTimeout = sourceTimeout;
-        _strategyProvider = strategyProvider ??
-                            new StaticGitHubUpdateCheckStrategyProvider(GitHubUpdateCheckStrategy.ApiThenAtom);
-        _log = log;
-    }
-
-    public async Task<GitHubReleaseLookupResult?> GetLatestReleaseAsync(
-        bool wantPrerelease,
-        CancellationToken cancellationToken = default)
-    {
-        if (_strategyProvider.GetStrategy() == GitHubUpdateCheckStrategy.ApiOnly)
-        {
-            return await GetLatestReleaseFromSourceAsync(_apiSource, "GitHub API", wantPrerelease, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        using var apiCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        using var fallbackCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var apiTask = GetLatestReleaseFromSourceAsync(_apiSource, "GitHub API", wantPrerelease, apiCts.Token);
-        var fallbackTask = GetLatestReleaseFromSourceAsync(_fallbackSource, "releases.atom", wantPrerelease, fallbackCts.Token);
-        var apiPreferredDelayTask = Task.Delay(_apiPreferredWait, cancellationToken);
-
-        if (await Task.WhenAny(apiTask, apiPreferredDelayTask).ConfigureAwait(false) == apiTask)
-        {
-            var apiRelease = await apiTask.ConfigureAwait(false);
-            if (apiRelease != null)
-            {
-                await CancelAndObserveAsync(fallbackCts, fallbackTask).ConfigureAwait(false);
-                return apiRelease;
-            }
-        }
-
-        if (fallbackTask.IsCompleted)
-        {
-            var fallbackRelease = await fallbackTask.ConfigureAwait(false);
-            if (fallbackRelease != null)
-            {
-                await CancelAndObserveAsync(apiCts, apiTask).ConfigureAwait(false);
-                return fallbackRelease;
-            }
-        }
-
-        var remainingTasks = new List<Task<GitHubReleaseLookupResult?>>();
-        if (!apiTask.IsCompleted)
-        {
-            remainingTasks.Add(apiTask);
-        }
-        if (!fallbackTask.IsCompleted)
-        {
-            remainingTasks.Add(fallbackTask);
-        }
-
-        while (remainingTasks.Count > 0)
-        {
-            var completedTask = await Task.WhenAny(remainingTasks).ConfigureAwait(false);
-            remainingTasks.Remove(completedTask);
-            var release = await completedTask.ConfigureAwait(false);
-            if (release != null)
-            {
-                if (!apiTask.IsCompleted)
-                {
-                    await CancelAndObserveAsync(apiCts, apiTask).ConfigureAwait(false);
-                }
-                if (!fallbackTask.IsCompleted)
-                {
-                    await CancelAndObserveAsync(fallbackCts, fallbackTask).ConfigureAwait(false);
-                }
-                return release;
-            }
-        }
-
-        return null;
-    }
-
-    private async Task<GitHubReleaseLookupResult?> GetLatestReleaseFromSourceAsync(
-        IGitHubReleaseSource source,
-        string sourceName,
-        bool wantPrerelease,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(_sourceTimeout);
-            return await source.GetLatestReleaseAsync(wantPrerelease, timeoutCts.Token).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-        {
-            _log?.Invoke($"{sourceName} lookup failed: {ex.Message}");
-            return null;
-        }
-    }
-
-    private static async Task CancelAndObserveAsync(
-        CancellationTokenSource cancellationTokenSource,
-        Task<GitHubReleaseLookupResult?> task)
-    {
-        cancellationTokenSource.Cancel();
-
-        try
-        {
-            await task.ConfigureAwait(false);
-        }
-        catch
-        {
-        }
-    }
-}
-
-public sealed class GitHubApiReleaseSource : IGitHubReleaseSource
-{
-    private readonly HttpClient _httpClient;
-    private readonly string _owner;
-    private readonly string _repository;
-
-    public GitHubApiReleaseSource(HttpClient httpClient, string owner, string repository)
-    {
-        _httpClient = httpClient;
-        _owner = owner;
-        _repository = repository;
-    }
-
-    public async Task<GitHubReleaseLookupResult?> GetLatestReleaseAsync(
-        bool wantPrerelease,
-        CancellationToken cancellationToken = default)
-    {
-        return wantPrerelease
-            ? await GetLatestPrereleaseAsync(cancellationToken).ConfigureAwait(false)
-            : await GetLatestStableReleaseAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task<GitHubReleaseLookupResult?> GetReleaseByTagAsync(
-        string tag,
-        CancellationToken cancellationToken = default)
-    {
-        if (string.IsNullOrWhiteSpace(tag))
-        {
-            return null;
-        }
-
-        using var request = new HttpRequestMessage(
-            HttpMethod.Get,
-            $"https://api.github.com/repos/{_owner}/{_repository}/releases/tags/{Uri.EscapeDataString(tag)}");
-        using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
-        {
-            return null;
-        }
-
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-        return ParseRelease(document.RootElement);
-    }
-
-    private async Task<GitHubReleaseLookupResult?> GetLatestStableReleaseAsync(CancellationToken cancellationToken)
-    {
-        using var request = new HttpRequestMessage(
-            HttpMethod.Get,
-            $"https://api.github.com/repos/{_owner}/{_repository}/releases/latest");
-        using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-        var release = ParseRelease(document.RootElement);
-        return release?.IsPrerelease == false ? release : null;
-    }
-
-    private async Task<GitHubReleaseLookupResult?> GetLatestPrereleaseAsync(CancellationToken cancellationToken)
-    {
-        using var request = new HttpRequestMessage(
-            HttpMethod.Get,
-            $"https://api.github.com/repos/{_owner}/{_repository}/releases?per_page=30");
-        using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-        if (document.RootElement.ValueKind != JsonValueKind.Array)
-        {
-            return null;
-        }
-
-        foreach (var item in document.RootElement.EnumerateArray())
-        {
-            var release = ParseRelease(item);
-            if (release?.IsPrerelease == true)
-            {
-                return release;
-            }
-        }
-
-        return null;
-    }
-
-    private static GitHubReleaseLookupResult? ParseRelease(JsonElement root)
-    {
-        if (root.ValueKind != JsonValueKind.Object)
-        {
-            return null;
-        }
-
-        var tag = ReadString(root, "tag_name");
-        if (string.IsNullOrWhiteSpace(tag))
-        {
-            return null;
-        }
-
-        var assets = new List<GitHubReleaseAssetLookupResult>();
-        if (root.TryGetProperty("assets", out var assetsElement) && assetsElement.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var asset in assetsElement.EnumerateArray())
-            {
-                var name = ReadString(asset, "name") ?? string.Empty;
-                var url = ReadString(asset, "browser_download_url") ?? string.Empty;
-                var size = asset.TryGetProperty("size", out var sizeProperty) && sizeProperty.TryGetInt64(out var parsedSize)
-                    ? parsedSize
-                    : 0;
-
-                if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(url))
-                {
-                    assets.Add(new GitHubReleaseAssetLookupResult(name, url, size));
-                }
-            }
-        }
-
-        var releaseName = ReadString(root, "name") ?? tag;
-        var body = ReadString(root, "body") ?? string.Empty;
-        var isPrerelease = ReadBool(root, "prerelease") == true;
-        var publishedAt = ParseDateTime(ReadString(root, "published_at"));
-
-        return new GitHubReleaseLookupResult(
-            tag,
-            GitHubReleaseLookup.NormalizeVersion(tag),
-            isPrerelease,
-            string.IsNullOrWhiteSpace(releaseName) ? tag : releaseName,
-            body,
-            assets,
-            publishedAt);
-    }
-
-    private static string? ReadString(JsonElement element, string propertyName)
-    {
-        return element.ValueKind == JsonValueKind.Object &&
-               element.TryGetProperty(propertyName, out var property) &&
-               property.ValueKind == JsonValueKind.String
-            ? property.GetString()
-            : null;
-    }
-
-    private static bool? ReadBool(JsonElement element, string propertyName)
-    {
-        return element.ValueKind == JsonValueKind.Object &&
-               element.TryGetProperty(propertyName, out var property)
-            ? property.ValueKind switch
-            {
-                JsonValueKind.True => true,
-                JsonValueKind.False => false,
-                _ => null
-            }
-            : null;
-    }
-
-    private static DateTimeOffset ParseDateTime(string? value)
-    {
-        return DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto)
-            ? dto
-            : DateTimeOffset.MinValue;
-    }
-}
-
-public sealed class GitHubAtomReleaseSource : IGitHubReleaseSource
-{
+    private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(8);
     private readonly HttpClient _httpClient;
     private readonly string _atomFeedUrl;
+    private readonly TimeSpan _requestTimeout;
 
-    public GitHubAtomReleaseSource(HttpClient httpClient, string atomFeedUrl)
+    public GitHubAtomReleaseSource(
+        HttpClient httpClient,
+        string atomFeedUrl,
+        TimeSpan? requestTimeout = null)
     {
-        _httpClient = httpClient;
-        _atomFeedUrl = atomFeedUrl;
+        _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+        _atomFeedUrl = atomFeedUrl ?? throw new ArgumentNullException(nameof(atomFeedUrl));
+        _requestTimeout = requestTimeout ?? DefaultRequestTimeout;
     }
 
     public async Task<GitHubReleaseLookupResult?> GetLatestReleaseAsync(
         bool wantPrerelease,
+        Func<GitHubReleaseLookupResult, CancellationToken, Task<bool>>? isReleaseAvailableAsync = null,
+        bool preferDirectGitHub = false,
+        int maxPages = 4,
         CancellationToken cancellationToken = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, _atomFeedUrl);
-        using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
+        maxPages = Math.Max(1, maxPages);
+        var seenTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string? afterTag = null;
 
-        var atom = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        foreach (var release in ParseReleaseAtomFeed(atom, _atomFeedUrl))
+        for (var page = 0; page < maxPages; page++)
         {
-            if (wantPrerelease == release.IsPrerelease)
+            cancellationToken.ThrowIfCancellationRequested();
+            var pageUrl = page == 0
+                ? _atomFeedUrl
+                : BuildPagedAtomUrl(_atomFeedUrl, afterTag!);
+
+            var document = await FetchAtomDocumentAsync(pageUrl, preferDirectGitHub, cancellationToken)
+                .ConfigureAwait(false);
+            if (document == null)
             {
-                return release;
+                break;
+            }
+
+            var addedAnyTag = false;
+            foreach (var release in ParseReleaseAtomFeed(document, _atomFeedUrl))
+            {
+                if (!seenTags.Add(release.Tag))
+                {
+                    continue;
+                }
+
+                addedAnyTag = true;
+                afterTag = release.Tag;
+
+                if (wantPrerelease != release.IsPrerelease)
+                {
+                    continue;
+                }
+
+                if (isReleaseAvailableAsync == null ||
+                    await isReleaseAvailableAsync(release, cancellationToken).ConfigureAwait(false))
+                {
+                    return release;
+                }
+            }
+
+            if (!addedAnyTag || string.IsNullOrWhiteSpace(afterTag))
+            {
+                break;
             }
         }
 
         return null;
+    }
+
+    private async Task<XDocument?> FetchAtomDocumentAsync(
+        string pageUrl,
+        bool preferDirectGitHub,
+        CancellationToken cancellationToken)
+    {
+        foreach (var candidateUrl in GitHubMirrorHelper.BuildCandidateUrls(pageUrl, preferDirectGitHub))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(_requestTimeout);
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, candidateUrl);
+                request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/atom+xml"));
+                request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/xml"));
+
+                using var response = await _httpClient
+                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
+                    .ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                {
+                    continue;
+                }
+
+                var mediaType = response.Content.Headers.ContentType?.MediaType;
+                if (string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var atom = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+                var document = XDocument.Parse(atom);
+                if (!string.Equals(document.Root?.Name.LocalName, "feed", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                return document;
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+            }
+        }
+
+        return null;
+    }
+
+    private static string BuildPagedAtomUrl(string atomFeedUrl, string afterTag)
+    {
+        var separator = atomFeedUrl.Contains('?', StringComparison.Ordinal) ? '&' : '?';
+        return $"{atomFeedUrl}{separator}after={Uri.EscapeDataString(afterTag)}";
     }
 
     private static IEnumerable<GitHubReleaseLookupResult> ParseReleaseAtomFeed(
-        string atom,
+        XDocument document,
         string atomFeedUrl)
     {
-        var document = XDocument.Parse(atom);
         XNamespace atomNamespace = "http://www.w3.org/2005/Atom";
         var atomFeedUri = Uri.TryCreate(atomFeedUrl, UriKind.Absolute, out var parsedAtomFeedUri)
             ? parsedAtomFeedUri

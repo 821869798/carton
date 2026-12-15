@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Net;
+using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
 using System.Text.RegularExpressions;
@@ -60,9 +62,8 @@ public class KernelManager : IKernelManager
     private readonly string _dataKernelPath;
     private readonly string _builtinKernelPath;
     private readonly string _builtinKernelMarkerPath;
-    private readonly HttpClient _httpClient = HttpClientFactory.External;
+    private readonly HttpClient _httpClient;
     private readonly AcceleratedFileDownloader _fileDownloader;
-    private readonly IGitHubUpdateCheckStrategyProvider _githubUpdateCheckStrategyProvider;
     private KernelInfo? _installedKernel;
 
     public event EventHandler<DownloadProgress>? DownloadProgressChanged;
@@ -73,7 +74,6 @@ public class KernelManager : IKernelManager
     public bool IsKernelInstalled => ResolveActiveKernel() != null;
     public string KernelPath => ResolveActiveKernel()?.Path ?? _dataKernelPath;
 
-    private static readonly TimeSpan GitHubApiPreferredWait = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan GitHubLookupTimeout = TimeSpan.FromSeconds(6);
     private const string GitHubDownloadUrl = "https://github.com/SagerNet/sing-box/releases/download";
     private const string GitHubReleasesAtomUrl = "https://github.com/SagerNet/sing-box/releases.atom";
@@ -81,12 +81,9 @@ public class KernelManager : IKernelManager
     private const string Ref1ndDownloadUrl = "https://github.com/reF1nd/sing-box-releases/releases/download";
     private const string Ref1ndReleasesAtomUrl = "https://github.com/reF1nd/sing-box-releases/releases.atom";
 
-    public KernelManager(
-        string baseDirectory,
-        IGitHubUpdateCheckStrategyProvider? githubUpdateCheckStrategyProvider = null)
+    public KernelManager(string baseDirectory, HttpClient? httpClient = null)
     {
-        _githubUpdateCheckStrategyProvider = githubUpdateCheckStrategyProvider ??
-                                             new StaticGitHubUpdateCheckStrategyProvider(GitHubUpdateCheckStrategy.ApiThenAtom);
+        _httpClient = httpClient ?? HttpClientFactory.External;
         _dataBinDirectory = Path.Combine(baseDirectory, "bin");
         var platform = PlatformInfo.Current;
         var fileName = $"sing-box{platform.Suffix}";
@@ -444,18 +441,14 @@ public class KernelManager : IKernelManager
     {
         try
         {
+            var preferDirectGitHub = IsDirectGitHubMirror(mirror);
             if (mirror is DownloadMirror.Ref1ndStable or DownloadMirror.Ref1ndTest)
             {
-                return await GetLatestRef1ndVersionAsync(mirror);
+                return await GetLatestRef1ndVersionAsync(mirror, preferDirectGitHub);
             }
 
             var wantPrerelease = IsOfficialPreReleaseMirror(mirror);
-            if (wantPrerelease)
-            {
-                return await GetLatestOfficialPreReleaseVersionAsync();
-            }
-
-            return await GetLatestOfficialReleaseVersionAsync();
+            return await GetLatestOfficialVersionAsync(wantPrerelease, preferDirectGitHub);
         }
         catch
         {
@@ -493,7 +486,7 @@ public class KernelManager : IKernelManager
             {
                 var platform = PlatformInfo.Current;
                 var ref1ndTag = string.IsNullOrWhiteSpace(version)
-                    ? await GetLatestRef1ndVersionAsync(mirror)
+                    ? await GetLatestRef1ndVersionAsync(mirror, IsDirectGitHubMirror(mirror))
                     : version;
                 if (string.IsNullOrWhiteSpace(ref1ndTag))
                 {
@@ -545,20 +538,13 @@ public class KernelManager : IKernelManager
             StatusChanged?.Invoke(this, $"Downloading sing-box {version}...");
 
             var currentPlatform = PlatformInfo.Current;
-            var assetName = $"sing-box-{version.TrimStart('v')}-{currentPlatform.OS}-{currentPlatform.Arch}";
             var archiveExt = currentPlatform.OS == "windows" ? ".zip" : ".tar.gz";
-            var originalUrl = $"{GitHubDownloadUrl}/{version}/{assetName}{archiveExt}";
-
-            var downloadUrlForMirror = mirror switch
-            {
-                DownloadMirror.GhProxy or DownloadMirror.GhProxyPreRelease => $"https://gh-proxy.com/{originalUrl}",
-                _ => originalUrl
-            };
+            var originalUrl = BuildOfficialPackageUrl(version, currentPlatform);
 
             var archiveFile = Path.Combine(
                 Path.GetTempPath(),
                 BuildStablePackageTempFileName("sing-box", version, currentPlatform.OS, currentPlatform.Arch, archiveExt));
-            await DownloadFileAsync(downloadUrlForMirror, archiveFile);
+            await DownloadFileWithMirrorFallbackAsync(originalUrl, archiveFile, IsDirectGitHubMirror(mirror));
             StatusChanged?.Invoke(this, $"Downloaded sing-box {version}");
 
             return new KernelPackageDownloadResult
@@ -723,33 +709,42 @@ public class KernelManager : IKernelManager
     private static bool IsOfficialPreReleaseMirror(DownloadMirror mirror)
         => mirror is DownloadMirror.GitHubPreRelease or DownloadMirror.GhProxyPreRelease;
 
-    private async Task<string?> GetLatestOfficialReleaseVersionAsync()
-        => await GetLatestGitHubReleaseVersionAsync(
-            "SagerNet",
-            "sing-box",
-            GitHubReleasesAtomUrl,
-            wantPrerelease: false);
+    private static bool IsDirectGitHubMirror(DownloadMirror mirror)
+        => mirror is DownloadMirror.GitHub or DownloadMirror.GitHubPreRelease;
 
-    private async Task<string?> GetLatestOfficialPreReleaseVersionAsync()
-        => await GetLatestGitHubReleaseVersionAsync(
-            "SagerNet",
-            "sing-box",
-            GitHubReleasesAtomUrl,
-            wantPrerelease: true);
+    private static string BuildOfficialPackageUrl(string version, PlatformInfo platform)
+    {
+        var assetName = $"sing-box-{version.TrimStart('v')}-{platform.OS}-{platform.Arch}";
+        var archiveExt = platform.OS == "windows" ? ".zip" : ".tar.gz";
+        return $"{GitHubDownloadUrl}/{version}/{assetName}{archiveExt}";
+    }
 
-    private async Task<string?> GetLatestRef1ndVersionAsync(DownloadMirror mirror)
+    private async Task<string?> GetLatestOfficialVersionAsync(bool wantPrerelease, bool preferDirectGitHub)
+    {
+        var platform = PlatformInfo.Current;
+        var source = new GitHubAtomReleaseSource(_httpClient, GitHubReleasesAtomUrl);
+        var release = await source.GetLatestReleaseAsync(
+            wantPrerelease,
+            (candidate, cancellationToken) => IsOfficialReleaseAvailableAsync(candidate.Tag, platform, preferDirectGitHub, cancellationToken),
+            preferDirectGitHub);
+        return release?.Tag;
+    }
+
+    private async Task<string?> GetLatestRef1ndVersionAsync(DownloadMirror mirror, bool preferDirectGitHub)
     {
         var wantPrerelease = mirror == DownloadMirror.Ref1ndTest;
-
-        return await GetLatestGitHubReleaseVersionAsync(
-            "reF1nd",
-            "sing-box-releases",
-            Ref1ndReleasesAtomUrl,
-            wantPrerelease);
+        var platform = PlatformInfo.Current;
+        var source = new GitHubAtomReleaseSource(_httpClient, Ref1ndReleasesAtomUrl);
+        var release = await source.GetLatestReleaseAsync(
+            wantPrerelease,
+            (candidate, cancellationToken) => IsRef1ndReleaseAvailableAsync(candidate.Tag, platform, preferDirectGitHub, cancellationToken),
+            preferDirectGitHub);
+        return release?.Tag;
     }
 
     private async Task<string?> DownloadRef1ndPackageAsync(PlatformInfo platform, string tagName, DownloadMirror mirror, string channelLabel)
     {
+        var preferDirectGitHub = IsDirectGitHubMirror(mirror);
         foreach (var candidate in GetRef1ndAssetCandidates(platform, tagName))
         {
             var tempExt = GetPackageExtension(candidate);
@@ -761,7 +756,7 @@ public class KernelManager : IKernelManager
             try
             {
                 StatusChanged?.Invoke(this, $"Downloading ref1nd sing-box {tagName} ({channelLabel})...");
-                await DownloadFileAsync(downloadUrl, tempFile);
+                await DownloadFileWithMirrorFallbackAsync(downloadUrl, tempFile, preferDirectGitHub);
                 return tempFile;
             }
             catch
@@ -861,20 +856,125 @@ public class KernelManager : IKernelManager
         return new string(chars);
     }
 
-    private async Task<string?> GetLatestGitHubReleaseVersionAsync(
-        string owner,
-        string repository,
-        string atomUrl,
-        bool wantPrerelease)
+    private async Task<bool> IsOfficialReleaseAvailableAsync(
+        string tag,
+        PlatformInfo platform,
+        bool preferDirectGitHub,
+        CancellationToken cancellationToken)
     {
-        var source = new PreferredGitHubReleaseSource(
-            new GitHubApiReleaseSource(_httpClient, owner, repository),
-            new GitHubAtomReleaseSource(_httpClient, atomUrl),
-            GitHubApiPreferredWait,
-            GitHubLookupTimeout,
-            _githubUpdateCheckStrategyProvider);
-        var release = await source.GetLatestReleaseAsync(wantPrerelease);
-        return release?.Tag;
+        var url = BuildOfficialPackageUrl(tag, platform);
+        var outcome = await ProbePackageUrlAsync(url, preferDirectGitHub, cancellationToken).ConfigureAwait(false);
+        if (outcome == AssetProbeOutcome.Unreachable)
+        {
+            throw new HttpRequestException("Kernel release assets are unreachable.");
+        }
+
+        return outcome == AssetProbeOutcome.Available;
+    }
+
+    private async Task<bool> IsRef1ndReleaseAvailableAsync(
+        string tag,
+        PlatformInfo platform,
+        bool preferDirectGitHub,
+        CancellationToken cancellationToken)
+    {
+        var candidates = GetRef1ndAssetCandidates(platform, tag);
+        if (candidates.Length == 0)
+        {
+            return true;
+        }
+
+        var anyProbeReachable = false;
+        foreach (var candidate in candidates)
+        {
+            var url = $"{Ref1ndDownloadUrl}/{tag}/{candidate}";
+            var outcome = await ProbePackageUrlAsync(url, preferDirectGitHub, cancellationToken).ConfigureAwait(false);
+            if (outcome == AssetProbeOutcome.Available)
+            {
+                return true;
+            }
+
+            if (outcome == AssetProbeOutcome.NotFound)
+            {
+                anyProbeReachable = true;
+            }
+        }
+
+        if (!anyProbeReachable)
+        {
+            throw new HttpRequestException("Ref1nd kernel release assets are unreachable.");
+        }
+
+        return false;
+    }
+
+    private async Task<AssetProbeOutcome> ProbePackageUrlAsync(
+        string originalUrl,
+        bool preferDirectGitHub,
+        CancellationToken cancellationToken)
+    {
+        var sawNotFound = false;
+
+        foreach (var candidateUrl in GitHubMirrorHelper.BuildCandidateUrls(originalUrl, preferDirectGitHub))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(GitHubLookupTimeout);
+
+                using var headRequest = new HttpRequestMessage(HttpMethod.Head, candidateUrl);
+                var response = await _httpClient
+                    .SendAsync(headRequest, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
+                    .ConfigureAwait(false);
+
+                if (response.StatusCode is HttpStatusCode.MethodNotAllowed or HttpStatusCode.Forbidden or HttpStatusCode.NotImplemented)
+                {
+                    response.Dispose();
+                    using var rangeRequest = new HttpRequestMessage(HttpMethod.Get, candidateUrl);
+                    rangeRequest.Headers.Range = new RangeHeaderValue(0, 0);
+                    response = await _httpClient
+                        .SendAsync(rangeRequest, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
+                        .ConfigureAwait(false);
+                }
+
+                using (response)
+                {
+                    if (response.IsSuccessStatusCode)
+                    {
+                        var mediaType = response.Content.Headers.ContentType?.MediaType;
+                        if (string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        return AssetProbeOutcome.Available;
+                    }
+
+                    if (response.StatusCode == HttpStatusCode.NotFound)
+                    {
+                        sawNotFound = true;
+                        if (!GitHubMirrorHelper.IsMirrorUrl(candidateUrl) ||
+                            response.Headers.Contains("x-github-request-id"))
+                        {
+                            return AssetProbeOutcome.NotFound;
+                        }
+                    }
+                }
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+            }
+        }
+
+        return sawNotFound ? AssetProbeOutcome.NotFound : AssetProbeOutcome.Unreachable;
+    }
+
+    private enum AssetProbeOutcome
+    {
+        Available,
+        NotFound,
+        Unreachable
     }
 
     /// <summary>
@@ -1081,6 +1181,38 @@ public class KernelManager : IKernelManager
             {
                 TryDeleteDirectory(rollbackDirectory);
             }
+        }
+    }
+
+    private async Task DownloadFileWithMirrorFallbackAsync(
+        string originalUrl,
+        string tempFile,
+        bool preferDirectGitHub)
+    {
+        var candidates = GitHubMirrorHelper.BuildCandidateUrls(originalUrl, preferDirectGitHub);
+        Exception? lastError = null;
+
+        foreach (var candidateUrl in candidates)
+        {
+            TryDeleteFile(tempFile);
+            TryDeleteFile(tempFile + ".download");
+            try
+            {
+                await DownloadFileAsync(candidateUrl, tempFile).ConfigureAwait(false);
+                TryDeleteFile(tempFile + ".download");
+                return;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                TryDeleteFile(tempFile);
+                TryDeleteFile(tempFile + ".download");
+            }
+        }
+
+        if (lastError != null)
+        {
+            throw lastError;
         }
     }
 

@@ -250,10 +250,6 @@
 	<x:String x:Key="Settings.General.AutoDisconnectConnectionsOnNodeSwitch">Auto disconnect connections on node switch (extra API interrupt)</x:String>
 	<x:String x:Key="Settings.General.SaveWindowPlacement">Remember window size and position</x:String>
 	<x:String x:Key="Settings.General.SaveWindowPlacement.Description">Restore the main window on next launch; invalid off-screen positions reset to the default size.</x:String>
-	<x:String x:Key="Settings.General.GitHubUpdateCheckStrategy">GitHub update check strategy</x:String>
-	<x:String x:Key="Settings.General.GitHubUpdateCheckStrategy.Description">Applies to Carton and kernel update checks.</x:String>
-	<x:String x:Key="Settings.General.GitHubUpdateCheckStrategy.ApiThenAtom">Prefer API, fallback to releases.atom</x:String>
-	<x:String x:Key="Settings.General.GitHubUpdateCheckStrategy.ApiOnly">API only</x:String>
 	<x:String x:Key="Settings.General.RemoteConfigProxy">Use proxy for remote config updates</x:String>
 	<x:String x:Key="Settings.General.RemoteConfigProxy.Description">Takes effect after sing-box starts.</x:String>
 	<x:String x:Key="Settings.General.CustomUserAgent">Custom User-Agent for subscription downloads</x:String>
@@ -273,12 +269,9 @@
 	<x:String x:Key="Settings.General.ElevatedTask.Failed">Failed to repair admin startup task</x:String>
 
 	<x:String x:Key="Settings.Section.Update">Updates</x:String>
-	<x:String x:Key="Settings.Update.Channel">Channel</x:String>
 	<x:String x:Key="Settings.Update.CurrentVersion">Current version</x:String>
 	<x:String x:Key="Settings.Update.LatestVersion">Latest available</x:String>
 	<x:String x:Key="Settings.Update.AutoCheck">Automatically check on startup</x:String>
-	<x:String x:Key="Settings.Update.Channel.ReleaseLabel">Release (stable)</x:String>
-	<x:String x:Key="Settings.Update.Channel.BetaLabel">Beta (preview)</x:String>
 	<x:String x:Key="Settings.Update.Check">Check for Updates</x:String>
 	<x:String x:Key="Settings.Update.Download">Download Update</x:String>
 	<x:String x:Key="Settings.Update.Apply">Restart to Apply</x:String>

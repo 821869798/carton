@@ -429,68 +429,6 @@ jobs:
 
           echo "RELEASE_ASSETS_DIR=$release_dir" >> "$GITHUB_ENV"
 
-      - name: Create or update GitHub release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.metadata.outputs.tag }}
-          REPO: ${{ github.repository }}
-          RELEASE_NAME: ${{ needs.metadata.outputs.release_name }}
-          IS_PRERELEASE: ${{ needs.metadata.outputs.is_prerelease }}
-          TARGET_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-
-          args=("$TAG" "--repo" "$REPO" "--title" "$RELEASE_NAME")
-          if [[ "$IS_PRERELEASE" == "true" ]]; then
-            args+=("--prerelease")
-          fi
-
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release edit "${args[@]}"
-          else
-            gh release create "${args[@]}" --target "$TARGET_SHA" --notes ""
-          fi
-
-      - name: Clear existing release assets
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.metadata.outputs.tag }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-
-          gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets[].id' 2>/dev/null | while read -r asset_id; do
-            [[ -n "$asset_id" ]] || continue
-            gh api "repos/$REPO/releases/assets/$asset_id" --method DELETE 2>/dev/null || true
-          done
-
-      - name: Upload release assets
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.metadata.outputs.tag }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-
-          uploads=()
-          for pattern in '*-Setup.exe' '*.AppImage' '*-portable.zip' '*-portable.tar.gz' '*-package.tar.gz' '*.deb' '*.rpm' '*.nupkg' 'releases*.json'; do
-            for f in "$RELEASE_ASSETS_DIR"/$pattern; do
-              [[ -f "$f" ]] || continue
-              uploads+=("$f")
-            done
-          done
-
-          if [[ ${#uploads[@]} -eq 0 ]]; then
-            echo "No files to upload." >&2
-            exit 1
-          fi
-
-          gh release upload "$TAG" "${uploads[@]}" --repo "$REPO" --clobber
-
       - name: Build commit changelog
         id: changelog
         uses: mikepenz/release-changelog-builder-action@v6.6.0
@@ -501,7 +439,7 @@ jobs:
           toTag: ${{ needs.metadata.outputs.tag }}
           failOnError: false
 
-      - name: Update release notes
+      - name: Prepare release notes
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -543,4 +481,148 @@ jobs:
             } >> "$notes_file"
           fi
 
-          gh release edit "$TAG" --repo "$REPO" --notes-file "$notes_file"
+      - name: Generate SHA-256 checksums and latest.json
+        shell: bash
+        env:
+          TAG: ${{ needs.metadata.outputs.tag }}
+          VERSION: ${{ needs.metadata.outputs.version }}
+          RELEASE_NAME: ${{ needs.metadata.outputs.release_name }}
+          REPO: ${{ github.repository }}
+          CHANGELOG: ${{ steps.changelog.outputs.changelog }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
+
+          release_dir = pathlib.Path(os.environ["RELEASE_ASSETS_DIR"])
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          release_name = os.environ["RELEASE_NAME"]
+          repo = os.environ["REPO"]
+          changelog = os.environ.get("CHANGELOG", "").strip()
+          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          package_suffixes = (
+              "-Setup.exe",
+              ".AppImage",
+              "-portable.zip",
+              "-portable.tar.gz",
+              "-package.tar.gz",
+              ".deb",
+              ".rpm",
+          )
+
+          assets = []
+          platforms = {}
+          platform_suffixes = {
+              "-win-x64-Setup.exe": "windows-x86_64",
+              "-win-arm64-Setup.exe": "windows-aarch64",
+              "-linux-x64.AppImage": "linux-x86_64",
+              "-linux-arm64.AppImage": "linux-aarch64",
+              "-linux-x64.deb": "linux-x86_64-deb",
+              "-linux-arm64.deb": "linux-aarch64-deb",
+              "-linux-x64.rpm": "linux-x86_64-rpm",
+              "-linux-arm64.rpm": "linux-aarch64-rpm",
+          }
+
+          for file_path in sorted(release_dir.iterdir(), key=lambda p: p.name):
+              if not file_path.is_file() or not file_path.name.endswith(package_suffixes):
+                  continue
+              digest = hashlib.sha256(file_path.read_bytes()).hexdigest().lower()
+              (release_dir / f"{file_path.name}.sha256").write_text(f"{digest}  {file_path.name}\n", encoding="utf-8")
+              size = file_path.stat().st_size
+              url = f"{base_url}/{file_path.name}"
+              assets.append({
+                  "name": file_path.name,
+                  "url": url,
+                  "size": size,
+                  "sha256": digest,
+              })
+              for suffix, platform_key in platform_suffixes.items():
+                  if file_path.name.endswith(suffix):
+                      platforms[platform_key] = {
+                          "url": url,
+                          "size": size,
+                          "sha256": digest,
+                      }
+
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "name": release_name,
+              "notes": changelog if changelog else release_name,
+              "pub_date": pub_date,
+              "platforms": platforms,
+              "assets": assets,
+          }
+          out = release_dir / "latest.json"
+          out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(out.read_text(encoding="utf-8"))
+          PY
+
+      - name: Create or update GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+          REPO: ${{ github.repository }}
+          RELEASE_NAME: ${{ needs.metadata.outputs.release_name }}
+          IS_PRERELEASE: ${{ needs.metadata.outputs.is_prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          args=("$TAG" "--repo" "$REPO" "--title" "$RELEASE_NAME" "--notes-file" "$notes_file")
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            args+=("--prerelease")
+          fi
+
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release edit "${args[@]}"
+          else
+            gh release create "${args[@]}" --target "$TARGET_SHA"
+          fi
+
+      - name: Clear existing release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets[].id' 2>/dev/null | while read -r asset_id; do
+            [[ -n "$asset_id" ]] || continue
+            gh api "repos/$REPO/releases/assets/$asset_id" --method DELETE 2>/dev/null || true
+          done
+
+      - name: Upload release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          uploads=()
+          for pattern in '*-Setup.exe' '*.AppImage' '*-portable.zip' '*-portable.tar.gz' '*-package.tar.gz' '*.deb' '*.rpm' '*.nupkg' 'releases*.json' '*.sha256' 'latest.json'; do
+            for f in "$RELEASE_ASSETS_DIR"/$pattern; do
+              [[ -f "$f" ]] || continue
+              uploads+=("$f")
+            done
+          done
+
+          if [[ ${#uploads[@]} -eq 0 ]]; then
+            echo "No files to upload." >&2
+            exit 1
+          fi
+
+          gh release upload "$TAG" "${uploads[@]}" --repo "$REPO" --clobber

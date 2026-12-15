@@ -1,12 +1,15 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using carton.Core.Models;
@@ -37,17 +40,12 @@ public interface IAppUpdateService
 
     long ResolveExpectedDownloadSize(AppUpdateResult update);
 
-    Task<AppUpdateResult?> CheckForUpdatesAsync(
-        string channel,
-        CancellationToken cancellationToken = default);
+    Task<AppUpdateResult?> CheckForUpdatesAsync(CancellationToken cancellationToken = default);
 
-    Task<GitHubReleaseInfo?> GetLatestReleaseInfoAsync(
-        string channel,
-        CancellationToken cancellationToken = default);
+    Task<GitHubReleaseInfo?> GetLatestReleaseInfoAsync(CancellationToken cancellationToken = default);
 
     Task DownloadUpdateAsync(
         AppUpdateResult update,
-        string channel,
         IProgress<AppUpdateDownloadProgress>? progress = null,
         CancellationToken cancellationToken = default);
 
@@ -57,7 +55,6 @@ public interface IAppUpdateService
 public sealed record AppUpdateResult(
     string Version,
     string? ReleaseNotesMarkdown,
-    string Channel,
     UpdateInfo? UpdateInfo,
     GitHubReleaseInfo ReleaseInfo);
 
@@ -73,7 +70,8 @@ public sealed record GitHubReleaseInfo(
 public sealed record GitHubAssetInfo(
     string Name,
     string DownloadUrl,
-    long Size);
+    long Size,
+    string? Sha256 = null);
 
 public sealed record AppUpdateDownloadProgress(
     int Percent,
@@ -82,8 +80,9 @@ public sealed record AppUpdateDownloadProgress(
 
 public sealed class AppUpdateService : IAppUpdateService
 {
-    private static readonly TimeSpan GitHubApiPreferredWait = TimeSpan.FromSeconds(3);
-    private static readonly TimeSpan GitHubLookupTimeout = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan DirectManifestLookupTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan ManifestLookupTimeout = TimeSpan.FromSeconds(10);
+    private const string ManifestUpdateUrlEnvVar = "CARTON_UPDATE_URL";
     private const string WindowsPortableHelperExecutableName = "carton-helper.exe";
     private const string UnixPortableHelperExecutableName = "carton-helper";
     private const string DefaultWindowsMainExecutableName = "carton.exe";
@@ -97,13 +96,13 @@ public sealed class AppUpdateService : IAppUpdateService
     private readonly HttpClient _httpClient;
     private readonly string _repoOwner;
     private readonly string _repoName;
-    private readonly IGitHubUpdateCheckStrategyProvider _githubUpdateCheckStrategyProvider;
+    private readonly string? _manifestUrlOverride;
+    private readonly string? _stateDirectoryOverride;
     private readonly bool _supportsInAppUpdates;
     private readonly bool _supportsDirectInstallerUpdates;
     private readonly bool _supportsDirectPortableUpdates;
 
     private VelopackAsset? _stagedRelease;
-    private string? _stagedChannel;
     private string? _downloadedInstallerPath;
     private string? _downloadedInstallerVersion;
     private string? _downloadedPortableArchivePath;
@@ -111,29 +110,29 @@ public sealed class AppUpdateService : IAppUpdateService
 
     public AppUpdateService(
         string repositoryUrl,
-        string? token = null,
         Action<string>? log = null,
-        IGitHubUpdateCheckStrategyProvider? githubUpdateCheckStrategyProvider = null)
+        HttpMessageHandler? httpMessageHandler = null,
+        string? manifestUrlOverride = null,
+        string? stateDirectoryOverride = null)
     {
         if (string.IsNullOrWhiteSpace(repositoryUrl))
         {
             throw new ArgumentException("Repository URL must be provided", nameof(repositoryUrl));
         }
 
-        _repositoryUrl = repositoryUrl;
         var repo = ParseRepository(repositoryUrl);
         _repoOwner = repo.owner;
         _repoName = repo.repo;
         _repositoryUrl = $"https://github.com/{_repoOwner}/{_repoName}";
         _log = log;
-        _githubUpdateCheckStrategyProvider = githubUpdateCheckStrategyProvider ??
-                                             new StaticGitHubUpdateCheckStrategyProvider(GitHubUpdateCheckStrategy.ApiThenAtom);
+        _manifestUrlOverride = manifestUrlOverride;
+        _stateDirectoryOverride = stateDirectoryOverride;
         _locator = new Lazy<IVelopackLocator>(() =>
             VelopackLocator.Current ?? VelopackLocator.CreateDefaultForPlatform());
-        _httpClient = new HttpClient
-        {
-            Timeout = GitHubLookupTimeout
-        };
+        _httpClient = httpMessageHandler != null
+            ? new HttpClient(httpMessageHandler, disposeHandler: false)
+            : new HttpClient();
+        _httpClient.Timeout = Timeout.InfiniteTimeSpan;
         _httpClient.DefaultRequestHeaders.UserAgent.Add(
             new ProductInfoHeaderValue("carton", CartonApplicationInfo.Version));
 
@@ -193,33 +192,31 @@ public sealed class AppUpdateService : IAppUpdateService
         }
     }
 
-    public async Task<AppUpdateResult?> CheckForUpdatesAsync(
-        string channel,
-        CancellationToken cancellationToken = default)
+    public async Task<AppUpdateResult?> CheckForUpdatesAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var releaseInfo = await GetLatestReleaseInfoAsync(channel, cancellationToken).ConfigureAwait(false);
+        var releaseInfo = await GetLatestReleaseInfoAsync(cancellationToken).ConfigureAwait(false);
         if (releaseInfo == null)
         {
-            Log($"No release found for channel={channel}");
+            Log("No release manifest found.");
             return null;
         }
 
         if (!IsRemoteVersionNewerThanCurrent(releaseInfo.Version))
         {
-            Log($"Current version ({CurrentVersion}) is up to date for channel={channel}");
+            Log($"Current version ({CurrentVersion}) is up to date.");
             return null;
         }
 
         if (!SupportsInAppUpdates)
         {
-            return new AppUpdateResult(releaseInfo.Version, releaseInfo.Body, channel, null, releaseInfo);
+            return new AppUpdateResult(releaseInfo.Version, releaseInfo.Body, null, releaseInfo);
         }
 
-        var manager = CreateManager(channel, releaseInfo, allowVersionDowngrade: true);
+        var manager = CreateManager(releaseInfo, allowVersionDowngrade: true);
         try
         {
-            Log($"Checking Velopack feed from release assets (channel={channel}, tag={releaseInfo.Tag}, allowVersionDowngrade={true})");
+            Log($"Checking Velopack feed from release assets (tag={releaseInfo.Tag}, allowVersionDowngrade={true})");
 
             var info = await manager.CheckForUpdatesAsync().ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
@@ -232,7 +229,7 @@ public sealed class AppUpdateService : IAppUpdateService
             }
 
             var version = info.TargetFullRelease.Version?.ToString() ?? releaseInfo.Version;
-            return new AppUpdateResult(version, releaseInfo.Body, channel, info, releaseInfo);
+            return new AppUpdateResult(version, releaseInfo.Body, info, releaseInfo);
         }
         finally
         {
@@ -240,31 +237,88 @@ public sealed class AppUpdateService : IAppUpdateService
         }
     }
 
-    public async Task<GitHubReleaseInfo?> GetLatestReleaseInfoAsync(
-        string channel,
-        CancellationToken cancellationToken = default)
+    public async Task<GitHubReleaseInfo?> GetLatestReleaseInfoAsync(CancellationToken cancellationToken = default)
     {
-        var wantsPrerelease = IsPrereleaseChannel(channel);
-        var releaseSource = CreateGitHubReleaseSource();
-        var release = await releaseSource.GetLatestReleaseAsync(wantsPrerelease, cancellationToken).ConfigureAwait(false);
-        if (release == null)
+        var manifestUrl = ResolveManifestUrl();
+        var candidates = GitHubMirrorHelper.BuildCandidateUrls(manifestUrl, preferDirectGitHub: true);
+        Exception? lastError = null;
+
+        foreach (var candidateUrl in candidates)
         {
-            Log($"No matching GitHub release found for channel={channel}");
-            return null;
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var attemptTimeout = !GitHubMirrorHelper.IsMirrorUrl(candidateUrl) && candidates.Count > 1
+                    ? DirectManifestLookupTimeout
+                    : ManifestLookupTimeout;
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(attemptTimeout);
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, candidateUrl);
+                request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+                using var response = await _httpClient
+                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
+                    .ConfigureAwait(false);
+
+                if (response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    Log($"Update manifest returned 404 at '{candidateUrl}'.");
+                    if (!GitHubMirrorHelper.IsMirrorUrl(candidateUrl) ||
+                        response.Headers.Contains("x-github-request-id"))
+                    {
+                        return null;
+                    }
+
+                    continue;
+                }
+
+                response.EnsureSuccessStatusCode();
+
+                var mediaType = response.Content.Headers.ContentType?.MediaType;
+                if (string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+                {
+                    var htmlError = new InvalidDataException($"Update manifest returned HTML at '{candidateUrl}'.");
+                    lastError = htmlError;
+                    Log($"{htmlError.Message} Trying next source.");
+                    continue;
+                }
+
+                await using var stream = await response.Content
+                    .ReadAsStreamAsync(timeoutCts.Token)
+                    .ConfigureAwait(false);
+                using var document = await JsonDocument
+                    .ParseAsync(stream, cancellationToken: timeoutCts.Token)
+                    .ConfigureAwait(false);
+
+                var release = ParseReleaseManifest(document.RootElement, manifestUrl);
+                if (release == null)
+                {
+                    var invalidError = new InvalidDataException($"Invalid update manifest at '{candidateUrl}'.");
+                    lastError = invalidError;
+                    Log(invalidError.Message);
+                    continue;
+                }
+
+                return release;
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                lastError = ex;
+                Log($"Update manifest lookup failed at '{candidateUrl}': {ex.Message}");
+            }
         }
 
-        var releaseInfo = ToGitHubReleaseInfo(release);
-        if (RequiresDirectReleaseAssets() && releaseInfo.Assets.Count == 0)
+        if (lastError != null)
         {
-            releaseInfo = await HydrateReleaseDetailsAsync(releaseInfo, cancellationToken).ConfigureAwait(false);
+            throw lastError;
         }
 
-        return releaseInfo;
+        return null;
     }
 
     public async Task DownloadUpdateAsync(
         AppUpdateResult update,
-        string channel,
         IProgress<AppUpdateDownloadProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
@@ -277,13 +331,29 @@ public sealed class AppUpdateService : IAppUpdateService
         {
             if (SupportsDirectInstallerUpdates)
             {
-                await DownloadInstallerUpdateAsync(update, progress, cancellationToken).ConfigureAwait(false);
+                var installerAsset = ResolvePreferredInstallerAsset(update.ReleaseInfo)
+                    ?? throw new InvalidOperationException("No Windows installer asset was found for this release.");
+                await DownloadDirectUpdateAsync(
+                    update.Version,
+                    installerAsset,
+                    update.ReleaseInfo,
+                    isInstaller: true,
+                    progress,
+                    cancellationToken).ConfigureAwait(false);
                 return;
             }
 
             if (SupportsDirectPortableUpdates)
             {
-                await DownloadPortableUpdateAsync(update, progress, cancellationToken).ConfigureAwait(false);
+                var portableAsset = ResolvePreferredPortableAsset(update.ReleaseInfo)
+                    ?? throw new InvalidOperationException("No portable asset was found for this release.");
+                await DownloadDirectUpdateAsync(
+                    update.Version,
+                    portableAsset,
+                    update.ReleaseInfo,
+                    isInstaller: false,
+                    progress,
+                    cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -291,10 +361,10 @@ public sealed class AppUpdateService : IAppUpdateService
         }
 
         var totalBytes = ResolveExpectedDownloadSize(update);
-        var manager = CreateManager(channel, update.ReleaseInfo);
+        var manager = CreateManager(update.ReleaseInfo);
         try
         {
-            Log($"Downloading update {update.Version} (channel={channel})");
+            Log($"Downloading update {update.Version}");
 
             await manager.DownloadUpdatesAsync(
                 update.UpdateInfo!,
@@ -309,7 +379,6 @@ public sealed class AppUpdateService : IAppUpdateService
                 cancellationToken).ConfigureAwait(false);
 
             _stagedRelease = update.UpdateInfo!.TargetFullRelease;
-            _stagedChannel = channel;
         }
         finally
         {
@@ -360,7 +429,7 @@ public sealed class AppUpdateService : IAppUpdateService
         }
 
         Log($"Applying update {_stagedRelease.Version} (restart={true})");
-        var updater = CreateManager(_stagedChannel);
+        var updater = CreateManager();
         try
         {
             updater.ApplyUpdatesAndRestart(
@@ -375,15 +444,12 @@ public sealed class AppUpdateService : IAppUpdateService
     }
 
     private UpdateManager CreateManager(
-        string? channel,
         GitHubReleaseInfo? releaseInfo = null,
         bool allowVersionDowngrade = false)
     {
-        var normalizedChannel = ResolveVelopackChannel(channel);
-
         var options = new UpdateOptions
         {
-            ExplicitChannel = normalizedChannel,
+            ExplicitChannel = ResolveVelopackChannel(),
             AllowVersionDowngrade = allowVersionDowngrade,
             MaximumDeltasBeforeFallback = 2
         };
@@ -392,7 +458,7 @@ public sealed class AppUpdateService : IAppUpdateService
         var source = new SimpleWebSource(
             GetReleaseDownloadBaseUrl(releaseInfo?.Tag),
             downloader,
-            GitHubLookupTimeout.TotalMinutes);
+            ManifestLookupTimeout.TotalMinutes);
         return new UpdateManager(source, options, _locator.Value);
     }
 
@@ -469,7 +535,7 @@ public sealed class AppUpdateService : IAppUpdateService
             return _stagedRelease;
         }
 
-        var manager = CreateManager(_stagedChannel);
+        var manager = CreateManager();
         try
         {
             _stagedRelease = manager.UpdatePendingRestart;
@@ -600,8 +666,21 @@ public sealed class AppUpdateService : IAppUpdateService
     private static string NormalizeVersion(string tag)
         => GitHubReleaseLookup.NormalizeVersion(tag);
 
-    private string GetReleasesAtomUrl()
-        => $"{_repositoryUrl}/releases.atom";
+    private string ResolveManifestUrl()
+    {
+        if (!string.IsNullOrWhiteSpace(_manifestUrlOverride))
+        {
+            return _manifestUrlOverride.Trim();
+        }
+
+        var envOverride = Environment.GetEnvironmentVariable(ManifestUpdateUrlEnvVar);
+        if (!string.IsNullOrWhiteSpace(envOverride))
+        {
+            return envOverride.Trim();
+        }
+
+        return $"{_repositoryUrl}/releases/latest/download/latest.json";
+    }
 
     private string GetReleaseDownloadBaseUrl(string? tag)
     {
@@ -616,46 +695,8 @@ public sealed class AppUpdateService : IAppUpdateService
             ? CurrentVersion
             : $"v{CurrentVersion}";
 
-    private static bool IsPrereleaseChannel(string? channel)
-        => string.Equals(channel, "beta", StringComparison.OrdinalIgnoreCase);
-
-    private PreferredGitHubReleaseSource CreateGitHubReleaseSource()
-        => new(
-            new GitHubApiReleaseSource(_httpClient, _repoOwner, _repoName),
-            new GitHubAtomReleaseSource(_httpClient, GetReleasesAtomUrl()),
-            GitHubApiPreferredWait,
-            GitHubLookupTimeout,
-            _githubUpdateCheckStrategyProvider,
-            Log);
-
-    private bool RequiresDirectReleaseAssets()
-        => !SupportsInAppUpdates && (SupportsDirectInstallerUpdates || SupportsDirectPortableUpdates);
-
-    private static GitHubReleaseInfo ToGitHubReleaseInfo(
-        GitHubReleaseLookupResult release,
-        GitHubReleaseInfo? fallback = null)
-    {
-        var assets = release.Assets.Count > 0
-            ? release.Assets
-                .Select(asset => new GitHubAssetInfo(asset.Name, asset.DownloadUrl, asset.Size))
-                .ToArray()
-            : fallback?.Assets ?? [];
-
-        return new GitHubReleaseInfo(
-            release.Tag,
-            release.Version,
-            release.IsPrerelease,
-            string.IsNullOrWhiteSpace(release.Name) ? fallback?.Name ?? release.Tag : release.Name,
-            string.IsNullOrWhiteSpace(release.Body) ? fallback?.Body ?? string.Empty : release.Body,
-            assets,
-            release.PublishedAt == DateTimeOffset.MinValue ? fallback?.PublishedAt ?? DateTimeOffset.MinValue : release.PublishedAt);
-    }
-
-    private static string ResolveVelopackChannel(string? channel)
-    {
-        var channelSuffix = IsPrereleaseChannel(channel) ? "beta" : "release";
-        return $"{GetPlatformRidPrefix()}-{channelSuffix}";
-    }
+    private static string ResolveVelopackChannel()
+        => $"{GetPlatformRidPrefix()}-release";
 
     private static string GetPlatformRidPrefix()
     {
@@ -692,125 +733,328 @@ public sealed class AppUpdateService : IAppUpdateService
         return "unknown";
     }
 
-    private async Task<GitHubReleaseInfo> HydrateReleaseDetailsAsync(
-        GitHubReleaseInfo fallback,
-        CancellationToken cancellationToken)
+    private GitHubReleaseInfo? ParseReleaseManifest(JsonElement root, string manifestUrl)
     {
-        try
+        if (root.ValueKind != JsonValueKind.Object)
         {
-            var release = await new GitHubApiReleaseSource(_httpClient, _repoOwner, _repoName)
-                .GetReleaseByTagAsync(fallback.Tag, cancellationToken)
-                .ConfigureAwait(false);
-            return release == null ? fallback : ToGitHubReleaseInfo(release, fallback);
+            return null;
         }
-        catch
+
+        if (ReadBool(root, "draft") == true || ReadBool(root, "prerelease") == true)
         {
-            return fallback;
+            return null;
         }
+
+        var rawVersion = ReadString(root, "version");
+        var rawTag = ReadString(root, "tag") ?? ReadString(root, "tag_name");
+        var versionSource = !string.IsNullOrWhiteSpace(rawVersion) ? rawVersion : rawTag;
+        if (string.IsNullOrWhiteSpace(versionSource))
+        {
+            return null;
+        }
+
+        var version = NormalizeVersion(versionSource);
+        if (string.IsNullOrWhiteSpace(version) || !NuGetVersion.TryParse(version, out _))
+        {
+            return null;
+        }
+
+        var tag = !string.IsNullOrWhiteSpace(rawTag) ? rawTag.Trim() : $"v{version}";
+        var notes = ReadString(root, "notes") ?? ReadString(root, "body") ?? string.Empty;
+        var name = ReadString(root, "name") ?? $"{_repoName} {version}";
+        var publishedAt = ParseDateTime(ReadString(root, "pub_date") ?? ReadString(root, "published_at"));
+
+        var assets = new List<GitHubAssetInfo>();
+        var seenAssetNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (root.TryGetProperty("assets", out var assetsElement) && assetsElement.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var asset in assetsElement.EnumerateArray())
+            {
+                var assetName = ReadString(asset, "name");
+                var downloadUrl = ReadString(asset, "url") ?? ReadString(asset, "browser_download_url");
+                var size = ReadInt64(asset, "size");
+                var sha256 = ReadString(asset, "sha256");
+
+                if (!string.IsNullOrWhiteSpace(assetName) &&
+                    !string.IsNullOrWhiteSpace(downloadUrl) &&
+                    IsAllowedAssetDownloadUrl(downloadUrl, manifestUrl) &&
+                    seenAssetNames.Add(assetName))
+                {
+                    assets.Add(new GitHubAssetInfo(assetName, downloadUrl.Trim(), size, sha256));
+                }
+            }
+        }
+
+        if (root.TryGetProperty("platforms", out var platformsElement) && platformsElement.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var platform in platformsElement.EnumerateObject())
+            {
+                if (platform.Value.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                var downloadUrl = ReadString(platform.Value, "url");
+                if (string.IsNullOrWhiteSpace(downloadUrl) ||
+                    !IsAllowedAssetDownloadUrl(downloadUrl, manifestUrl))
+                {
+                    continue;
+                }
+
+                var assetName = ExtractFileNameFromUrl(downloadUrl);
+                if (string.IsNullOrWhiteSpace(assetName) || !seenAssetNames.Add(assetName))
+                {
+                    continue;
+                }
+
+                var size = ReadInt64(platform.Value, "size");
+                var sha256 = ReadString(platform.Value, "sha256");
+                assets.Add(new GitHubAssetInfo(assetName, downloadUrl.Trim(), size, sha256));
+            }
+        }
+
+        return new GitHubReleaseInfo(
+            tag,
+            version,
+            false,
+            string.IsNullOrWhiteSpace(name) ? tag : name,
+            notes,
+            assets,
+            publishedAt);
     }
 
-    private async Task DownloadInstallerUpdateAsync(
-        AppUpdateResult update,
+    private bool IsAllowedAssetDownloadUrl(string downloadUrl, string manifestUrl)
+    {
+        if (!Uri.TryCreate(downloadUrl.Trim(), UriKind.Absolute, out var assetUri) ||
+            (assetUri.Scheme != Uri.UriSchemeHttp && assetUri.Scheme != Uri.UriSchemeHttps))
+        {
+            return false;
+        }
+
+        var expectedDownloadPrefix = $"{_repositoryUrl}/releases/download/";
+        if (assetUri.AbsoluteUri.StartsWith(expectedDownloadPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return Uri.TryCreate(manifestUrl, UriKind.Absolute, out var manifestUri) &&
+               !string.Equals(manifestUri.Host, "github.com", StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(assetUri.Scheme, manifestUri.Scheme, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(assetUri.Host, manifestUri.Host, StringComparison.OrdinalIgnoreCase) &&
+               assetUri.Port == manifestUri.Port;
+    }
+
+    private static string? ExtractFileNameFromUrl(string url)
+    {
+        var candidate = Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            ? uri.AbsolutePath
+            : url.Split('?', '#')[0];
+        var segment = candidate.TrimEnd('/').Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
+        return string.IsNullOrWhiteSpace(segment) ? null : Uri.UnescapeDataString(segment);
+    }
+
+    private static string? ReadString(JsonElement element, string propertyName)
+    {
+        return element.ValueKind == JsonValueKind.Object &&
+               element.TryGetProperty(propertyName, out var property) &&
+               property.ValueKind == JsonValueKind.String
+            ? property.GetString()
+            : null;
+    }
+
+    private static bool? ReadBool(JsonElement element, string propertyName)
+    {
+        return element.ValueKind == JsonValueKind.Object &&
+               element.TryGetProperty(propertyName, out var property)
+            ? property.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                _ => null
+            }
+            : null;
+    }
+
+    private static long ReadInt64(JsonElement element, string propertyName)
+    {
+        return element.ValueKind == JsonValueKind.Object &&
+               element.TryGetProperty(propertyName, out var property) &&
+               property.TryGetInt64(out var parsedValue)
+            ? parsedValue
+            : 0;
+    }
+
+    private static DateTimeOffset ParseDateTime(string? value)
+    {
+        return DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto)
+            ? dto
+            : DateTimeOffset.MinValue;
+    }
+
+    internal async Task DownloadDirectUpdateAsync(
+        string targetVersion,
+        GitHubAssetInfo asset,
+        GitHubReleaseInfo releaseInfo,
+        bool isInstaller,
         IProgress<AppUpdateDownloadProgress>? progress,
         CancellationToken cancellationToken)
     {
-        var asset = ResolvePreferredInstallerAsset(update.ReleaseInfo);
-        if (asset == null)
+        var candidates = GitHubMirrorHelper.BuildCandidateUrls(asset.DownloadUrl);
+        if (candidates.Count == 0)
         {
-            throw new InvalidOperationException("No Windows installer asset was found for this release.");
+            throw new InvalidOperationException($"Asset '{asset.Name}' has no valid download URL.");
         }
 
         var fileName = Path.GetFileName(asset.Name);
-        var tempPath = Path.Combine(Path.GetTempPath(), fileName);
+        var downloadDirectory = !string.IsNullOrWhiteSpace(_stateDirectoryOverride)
+            ? _stateDirectoryOverride
+            : Path.GetTempPath();
+        Directory.CreateDirectory(downloadDirectory);
+        var tempPath = Path.Combine(downloadDirectory, fileName);
         var partialPath = tempPath + ".partial";
         ClearDownloadedDirectUpdateState();
-        TryDeleteFile(partialPath);
-        using var httpClient = new HttpClient
-        {
-            Timeout = Timeout.InfiniteTimeSpan
-        };
-        httpClient.DefaultRequestHeaders.UserAgent.Add(
-            new ProductInfoHeaderValue("carton", CartonApplicationInfo.Version));
-        var downloader = new AcceleratedFileDownloader(httpClient, Log);
-        try
-        {
-            await downloader.DownloadFileAsync(
-                asset.DownloadUrl,
-                partialPath,
-                new Progress<FileDownloadProgress>(downloadProgress =>
-                {
-                    var totalBytes = downloadProgress.TotalBytes > 0 ? downloadProgress.TotalBytes : asset.Size;
-                    var percent = totalBytes > 0
-                        ? (int)Math.Clamp(downloadProgress.BytesReceived * 100 / totalBytes, 0, 100)
-                        : 0;
-                    progress?.Report(new AppUpdateDownloadProgress(percent, downloadProgress.BytesReceived, totalBytes));
-                }),
-                cancellationToken).ConfigureAwait(false);
 
-            ValidateDownloadedDirectUpdateFile(partialPath, asset.Size);
-            File.Move(partialPath, tempPath, overwrite: true);
-        }
-        catch
+        Exception? lastError = null;
+        foreach (var candidateUrl in candidates)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             TryDeleteFile(partialPath);
-            throw;
+            TryDeleteFile(partialPath + ".download");
+
+            using var downloadClient = new HttpClient
+            {
+                Timeout = Timeout.InfiniteTimeSpan
+            };
+            downloadClient.DefaultRequestHeaders.UserAgent.Add(
+                new ProductInfoHeaderValue("carton", CartonApplicationInfo.Version));
+            var downloader = new AcceleratedFileDownloader(downloadClient, Log);
+
+            try
+            {
+                await downloader.DownloadFileAsync(
+                    candidateUrl,
+                    partialPath,
+                    new Progress<FileDownloadProgress>(downloadProgress =>
+                    {
+                        var totalBytes = downloadProgress.TotalBytes > 0 ? downloadProgress.TotalBytes : asset.Size;
+                        var percent = totalBytes > 0
+                            ? (int)Math.Clamp(downloadProgress.BytesReceived * 100 / totalBytes, 0, 100)
+                            : 0;
+                        progress?.Report(new AppUpdateDownloadProgress(percent, downloadProgress.BytesReceived, totalBytes));
+                    }),
+                    cancellationToken).ConfigureAwait(false);
+
+                ValidateDownloadedDirectUpdateFile(partialPath, asset.Size);
+                await VerifyDownloadedAssetSha256Async(partialPath, asset, releaseInfo, cancellationToken)
+                    .ConfigureAwait(false);
+
+                File.Move(partialPath, tempPath, overwrite: true);
+                TryDeleteFile(partialPath + ".download");
+
+                if (isInstaller)
+                {
+                    _downloadedInstallerPath = tempPath;
+                    _downloadedInstallerVersion = targetVersion;
+                    PersistPendingDirectUpdateState(DirectUpdateKindInstaller, targetVersion, tempPath);
+                }
+                else
+                {
+                    _downloadedPortableArchivePath = tempPath;
+                    _downloadedPortableArchiveVersion = targetVersion;
+                    PersistPendingDirectUpdateState(DirectUpdateKindPortable, targetVersion, tempPath);
+                }
+
+                return;
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                lastError = ex;
+                TryDeleteFile(partialPath);
+                TryDeleteFile(partialPath + ".download");
+                Log($"Direct update download failed via '{candidateUrl}': {ex.Message}");
+            }
         }
 
-        _downloadedInstallerPath = tempPath;
-        _downloadedInstallerVersion = update.Version;
-        PersistPendingDirectUpdateState(DirectUpdateKindInstaller, update.Version, tempPath);
+        if (lastError != null)
+        {
+            throw lastError;
+        }
     }
 
-    private async Task DownloadPortableUpdateAsync(
-        AppUpdateResult update,
-        IProgress<AppUpdateDownloadProgress>? progress,
+    internal async Task VerifyDownloadedAssetSha256Async(
+        string filePath,
+        GitHubAssetInfo asset,
+        GitHubReleaseInfo releaseInfo,
+        CancellationToken cancellationToken = default)
+    {
+        var expectedSha256 = await ResolveExpectedSha256Async(asset, releaseInfo, cancellationToken)
+            .ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(expectedSha256) || !IsValidSha256Hex(expectedSha256))
+        {
+            throw new InvalidDataException($"Missing or invalid SHA-256 checksum for '{asset.Name}'.");
+        }
+
+        await using var stream = File.OpenRead(filePath);
+        var hashBytes = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
+        var actualHex = Convert.ToHexStringLower(hashBytes);
+        if (!string.Equals(actualHex, expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException(
+                $"SHA-256 verification failed for '{asset.Name}': expected {expectedSha256.Trim()}, got {actualHex}.");
+        }
+    }
+
+    private static bool IsValidSha256Hex(string value)
+        => value.Length == 64 && value.All(Uri.IsHexDigit);
+
+    private async Task<string?> ResolveExpectedSha256Async(
+        GitHubAssetInfo asset,
+        GitHubReleaseInfo releaseInfo,
         CancellationToken cancellationToken)
     {
-        var asset = ResolvePreferredPortableAsset(update.ReleaseInfo);
-        if (asset == null)
+        if (!string.IsNullOrWhiteSpace(asset.Sha256))
         {
-            throw new InvalidOperationException("No Windows portable asset was found for this release.");
+            return asset.Sha256.Trim();
         }
 
-        var fileName = Path.GetFileName(asset.Name);
-        var tempPath = Path.Combine(Path.GetTempPath(), fileName);
-        var partialPath = tempPath + ".partial";
-        ClearDownloadedDirectUpdateState();
-        TryDeleteFile(partialPath);
-        using var httpClient = new HttpClient
+        var sidecarName = $"{asset.Name}.sha256";
+        var sidecarAsset = releaseInfo.Assets.FirstOrDefault(candidate =>
+            string.Equals(candidate.Name, sidecarName, StringComparison.OrdinalIgnoreCase));
+        if (sidecarAsset == null || string.IsNullOrWhiteSpace(sidecarAsset.DownloadUrl))
         {
-            Timeout = Timeout.InfiniteTimeSpan
-        };
-        httpClient.DefaultRequestHeaders.UserAgent.Add(
-            new ProductInfoHeaderValue("carton", CartonApplicationInfo.Version));
-        var downloader = new AcceleratedFileDownloader(httpClient, Log);
-        try
+            return null;
+        }
+
+        foreach (var candidateUrl in GitHubMirrorHelper.BuildCandidateUrls(sidecarAsset.DownloadUrl))
         {
-            await downloader.DownloadFileAsync(
-                asset.DownloadUrl,
-                partialPath,
-                new Progress<FileDownloadProgress>(downloadProgress =>
+            try
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(ManifestLookupTimeout);
+
+                using var response = await _httpClient.GetAsync(candidateUrl, timeoutCts.Token).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
                 {
-                    var totalBytes = downloadProgress.TotalBytes > 0 ? downloadProgress.TotalBytes : asset.Size;
-                    var percent = totalBytes > 0
-                        ? (int)Math.Clamp(downloadProgress.BytesReceived * 100 / totalBytes, 0, 100)
-                        : 0;
-                    progress?.Report(new AppUpdateDownloadProgress(percent, downloadProgress.BytesReceived, totalBytes));
-                }),
-                cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
 
-            ValidateDownloadedDirectUpdateFile(partialPath, asset.Size);
-            File.Move(partialPath, tempPath, overwrite: true);
-        }
-        catch
-        {
-            TryDeleteFile(partialPath);
-            throw;
+                var content = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+                var token = content
+                    .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+                    .FirstOrDefault()?.Trim();
+                if (!string.IsNullOrWhiteSpace(token) && IsValidSha256Hex(token))
+                {
+                    return token;
+                }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                Log($"SHA-256 sidecar fetch failed at '{candidateUrl}': {ex.Message}");
+            }
         }
 
-        _downloadedPortableArchivePath = tempPath;
-        _downloadedPortableArchiveVersion = update.Version;
-        PersistPendingDirectUpdateState(DirectUpdateKindPortable, update.Version, tempPath);
+        return null;
     }
 
     private void RestorePendingDirectUpdateState()
@@ -872,8 +1116,8 @@ public sealed class AppUpdateService : IAppUpdateService
     {
         try
         {
-            var appDataPath = PathHelper.GetAppDataPath();
-            Directory.CreateDirectory(appDataPath);
+            var stateDirectory = ResolveStateDirectory();
+            Directory.CreateDirectory(stateDirectory);
             File.WriteAllLines(
                 GetPendingDirectUpdateStatePath(),
                 [kind, version, updatePath]);
@@ -929,8 +1173,13 @@ public sealed class AppUpdateService : IAppUpdateService
         }
     }
 
-    private static string GetPendingDirectUpdateStatePath()
-        => Path.Combine(PathHelper.GetAppDataPath(), PendingDirectUpdateStateFileName);
+    private string ResolveStateDirectory()
+        => !string.IsNullOrWhiteSpace(_stateDirectoryOverride)
+            ? _stateDirectoryOverride
+            : PathHelper.GetAppDataPath();
+
+    private string GetPendingDirectUpdateStatePath()
+        => Path.Combine(ResolveStateDirectory(), PendingDirectUpdateStateFileName);
 
     private void TryDeleteFile(string path)
     {
